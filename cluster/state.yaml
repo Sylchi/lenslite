@@ -1,0 +1,9 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cluster-state
+  namespace: default
+data:
+  managedBy: lenslite
+  gitRepo: Sylchi/lenslite
+  branch: main
