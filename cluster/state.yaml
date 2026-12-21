@@ -5,5 +5,4 @@ metadata:
   namespace: default
 data:
   managedBy: lenslite
-  gitRepo: Sylchi/lenslite
-  branch: main
+  note: edit and commit from the Git view
