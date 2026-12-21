@@ -1,0 +1,12 @@
+import puppeteer from "/tmp/opencode/lens-build/node_modules/puppeteer-core/lib/esm/puppeteer/puppeteer-core.js";
+const browser = await puppeteer.connect({ browserURL: "http://127.0.0.1:9333", defaultViewport: null });
+const pages = await browser.pages();
+const page = pages.find((p) => p.url().includes("8099"));
+page.on("console", (m) => console.log("[console." + m.type() + "]", m.text()));
+page.on("pageerror", (e) => console.log("[pageerror]", e.message, e.stack));
+page.on("requestfailed", (r) => console.log("[reqfail]", r.url(), r.failure()?.errorText));
+await page.reload({ waitUntil: "load" });
+await new Promise((r) => setTimeout(r, 6000));
+console.log("BODY:", (await page.evaluate(() => document.body.innerText)).slice(0, 600));
+console.log("IDB:", await page.evaluate(async () => typeof indexedDB));
+process.exit(0);

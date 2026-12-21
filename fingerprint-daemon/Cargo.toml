@@ -1,0 +1,17 @@
+[package]
+name = "fingerprint-daemon"
+version = "0.1.0"
+edition = "2021"
+description = "Goodix MOC fingerprint daemon — WASI Preview 1 module for the LensLite cluster"
+license = "MIT"
+
+[[bin]]
+name = "fingerprint-daemon"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

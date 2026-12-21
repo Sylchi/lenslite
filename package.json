@@ -1,0 +1,14 @@
+{
+  "name": "lenslite",
+  "version": "2.1.0",
+  "private": true,
+  "description": "LensLite — browser-native Kubernetes console with P2P devices, WASI workloads and Git state",
+  "scripts": {
+    "build": "node console/scripts/build.mjs && node console/scripts/check-dist.mjs",
+    "build:console": "node console/scripts/build.mjs",
+    "build:daemon": "cargo build --release --manifest-path fingerprint-daemon/Cargo.toml --target wasm32-wasip1",
+    "check": "node console/scripts/check-dist.mjs",
+    "dev": "wrangler dev --port 8787 --ip 127.0.0.1",
+    "deploy": "node console/scripts/build.mjs && node console/scripts/check-dist.mjs && wrangler deploy"
+  }
+}

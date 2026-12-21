@@ -1,0 +1,25 @@
+# dependencies
+node_modules/
+console/node_modules/
+
+# local worker state + secrets
+.wrangler/
+.dev.vars
+.env
+.env.local
+
+# generated console output (build with `npm run build`)
+/index.html
+/_headers
+/sw.js
+/public/index.html
+/public/_headers
+console/dist/
+console/src/lib/fp-daemon.generated.ts
+
+# rust build output (built wasm images live under images/)
+fingerprint-daemon/target/
+
+# misc
+*.log
+.DS_Store
