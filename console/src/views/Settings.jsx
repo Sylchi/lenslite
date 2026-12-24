@@ -417,7 +417,7 @@ export function SettingsView() {
             <div class="space-y-3">
               <TextField value={manifestDraft()} onChange={setManifestDraft} class="gap-1">
                 <TextFieldLabel class="text-[10.5px] font-semibold tracking-wide text-muted-foreground uppercase">Update manifest URL</TextFieldLabel>
-                <TextFieldInput class="h-8 bg-background/60 font-mono text-[11px]" placeholder="https://lenslite.kensservices.workers.dev/updates/android.json" aria-label="Update manifest URL"/>
+                <TextFieldInput class="h-8 bg-background/60 font-mono text-[11px]" placeholder="https://sylchi.github.io/lenslite/updates/android.json" aria-label="Update manifest URL"/>
               </TextField>
               <div class="flex flex-wrap items-center gap-4">
                 <label class="flex items-center gap-2 text-[11.5px] text-muted-foreground">

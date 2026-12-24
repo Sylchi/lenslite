@@ -1,16 +1,19 @@
 /* Docker Hub / OCI image client, layer cache and rootfs materializer.
  *
  * Browser-native pulls from Docker Hub, GHCR (ghcr.io) and Quay (quay.io)
- * go through the same-origin /api/oci/* proxy in worker.js (and
- * console/scripts/serve.mjs for local dev) because none of those registries
- * send CORS headers. Images are resolved for linux/arm64 because the
- * unkernel full-system VM runs aarch64 Linux userlands. Integrity is checked
- * against every OCI digest (manifest, config and layers) with host WebCrypto
- * SHA-256; missing host crypto fails closed. Nothing here claims to support
- * other architectures, privileged containers or arbitrary OCI registries.
+ * talk directly to the registries' token, manifest and blob endpoints from
+ * this tab. Major registries do not normally send CORS headers for browser
+ * origins, so direct pulls fail explicitly with a CORS/network error; an
+ * optional user-configured CORS-capable relay (opts.apiBase / opts.ociRelay)
+ * can be used when available. There is no bundled proxy or Worker dependency.
+ * Images are resolved for linux/arm64 because the unkernel full-system VM runs
+ * aarch64 Linux userlands. Integrity is checked against every OCI digest
+ * (manifest, config and layers) with host WebCrypto SHA-256; missing host
+ * crypto fails closed. Nothing here claims to support other architectures,
+ * privileged containers or arbitrary OCI registries.
  */
 
-export const DEFAULT_OCI_API = "/api/oci";
+export const DEFAULT_OCI_API = "";
 export const OCI_TARGET_PLATFORM = { os: "linux", architecture: "arm64", variant: "v8" };
 export const OCI_MANIFEST_ACCEPT = [
   "application/vnd.oci.image.index.v1+json",
@@ -24,9 +27,18 @@ export const OCI_MANIFEST_ACCEPT = [
  * canonical image references. Docker Hub keeps its short canonical form
  * (`library/nginx:tag`) for compatibility with earlier pulls. */
 export const OCI_REGISTRIES = Object.freeze({
-    "docker.io": { id: "docker.io", hosts: ["docker.io", "index.docker.io", "registry-1.docker.io"], canonicalHost: "" },
-    "ghcr.io": { id: "ghcr.io", hosts: ["ghcr.io"], canonicalHost: "ghcr.io" },
-    "quay.io": { id: "quay.io", hosts: ["quay.io"], canonicalHost: "quay.io" },
+    "docker.io": {
+        id: "docker.io", hosts: ["docker.io", "index.docker.io", "registry-1.docker.io"], canonicalHost: "",
+        authUrl: "https://auth.docker.io/token", registryUrl: "https://registry-1.docker.io", service: "registry.docker.io",
+    },
+    "ghcr.io": {
+        id: "ghcr.io", hosts: ["ghcr.io"], canonicalHost: "ghcr.io",
+        authUrl: "https://ghcr.io/token", registryUrl: "https://ghcr.io", service: "ghcr.io",
+    },
+    "quay.io": {
+        id: "quay.io", hosts: ["quay.io"], canonicalHost: "quay.io",
+        authUrl: "https://quay.io/v2/auth", registryUrl: "https://quay.io", service: "quay.io",
+    },
 });
 export function knownOciRegistry(host) {
     const h = String(host || "").trim().toLowerCase();
@@ -186,7 +198,7 @@ export async function gunzipLayer(bytes) {
 }
 
 /* ============================================================
-   Registry API via same-origin proxy
+   Registry API (direct browser fetch, optional explicit relay)
    ============================================================ */
 function resolveFetch(opts) {
     const fn = (opts && opts.fetchImpl) || globalThis.fetch;
@@ -195,7 +207,15 @@ function resolveFetch(opts) {
     return fn;
 }
 
-function ociProxyUrl(api, endpoint, parsed, params) {
+/* Optional relay: only used when explicitly configured by the caller
+ * (or through opts.apiBase for backward compatibility). The default path is
+ * direct browser fetch against the registry. */
+function ociRelayBase(opts) {
+    const raw = String((opts && (opts.apiBase || opts.ociRelay || opts.relayUrl)) || "").trim();
+    return raw ? raw.replace(/\/+$/, "") : "";
+}
+
+function ociRelayUrl(base, endpoint, parsed, params) {
     const q = new URLSearchParams();
     if (parsed.registry && parsed.registry !== "docker.io")
         q.set("registry", parsed.registry);
@@ -205,19 +225,37 @@ function ociProxyUrl(api, endpoint, parsed, params) {
                 q.set(k, String(v));
         }
     }
-    return api + endpoint + "?" + q.toString();
+    return base + endpoint + "?" + q.toString();
+}
+
+function registryAuthUrl(parsed) {
+    const reg = OCI_REGISTRIES[parsed.registry];
+    const q = new URLSearchParams({ service: reg.service, scope: "repository:" + parsed.repository + ":pull" });
+    return reg.authUrl + "?" + q.toString();
+}
+
+function registryUrl(parsed, suffix) {
+    const reg = OCI_REGISTRIES[parsed.registry];
+    return reg.registryUrl + "/v2/" + parsed.repository + "/" + suffix;
+}
+
+function corsHint(parsed, detail) {
+    return parsed.registry + " direct browser request failed (network error or missing CORS headers on " + parsed.registry + "): " + detail + ". Configure a CORS-capable OCI relay if direct registry access is blocked.";
 }
 
 async function fetchToken(parsed, opts) {
     const fetchImpl = resolveFetch(opts);
-    const api = (opts && opts.apiBase) || DEFAULT_OCI_API;
-    const url = ociProxyUrl(api, "/token", parsed, { repo: parsed.repository });
+    const relay = ociRelayBase(opts);
+    const url = relay
+        ? ociRelayUrl(relay, "/token", parsed, { repo: parsed.repository })
+        : registryAuthUrl(parsed);
     let res;
     try {
         res = await fetchImpl(url, { headers: { accept: "application/json" }, cache: "no-store" });
     }
     catch (e) {
-        throw ociError("network_error", parsed.registry + " token request failed: " + (e && e.message ? e.message : String(e)));
+        const detail = e && e.message ? e.message : String(e);
+        throw ociError("network_error", relay ? parsed.registry + " token request failed: " + detail : corsHint(parsed, detail));
     }
     if (!res.ok) throw ociError("registry_error", parsed.registry + " token request failed (" + res.status + ")");
     let body;
@@ -235,8 +273,10 @@ async function fetchToken(parsed, opts) {
 
 async function fetchManifestBytes(parsed, reference, token, opts) {
     const fetchImpl = resolveFetch(opts);
-    const api = (opts && opts.apiBase) || DEFAULT_OCI_API;
-    const url = ociProxyUrl(api, "/manifest", parsed, { repo: parsed.repository, ref: reference });
+    const relay = ociRelayBase(opts);
+    const url = relay
+        ? ociRelayUrl(relay, "/manifest", parsed, { repo: parsed.repository, ref: reference })
+        : registryUrl(parsed, "manifests/" + encodeURIComponent(reference));
     let res;
     try {
         res = await fetchImpl(url, {
@@ -245,7 +285,8 @@ async function fetchManifestBytes(parsed, reference, token, opts) {
         });
     }
     catch (e) {
-        throw ociError("network_error", parsed.registry + " manifest request failed: " + (e && e.message ? e.message : String(e)));
+        const detail = e && e.message ? e.message : String(e);
+        throw ociError("network_error", relay ? parsed.registry + " manifest request failed: " + detail : corsHint(parsed, detail));
     }
     const bytes = new Uint8Array(await res.arrayBuffer());
     if (!res.ok) {
@@ -325,11 +366,13 @@ export function selectPlatformManifest(index, target = OCI_TARGET_PLATFORM) {
 
 async function downloadBlob(parsed, descriptor, token, opts) {
     const fetchImpl = resolveFetch(opts);
-    const api = (opts && opts.apiBase) || DEFAULT_OCI_API;
+    const relay = ociRelayBase(opts);
     const digest = descriptor.digest;
     if (!DIGEST_RE.test(digest || ""))
         throw ociError("invalid_manifest", "Layer descriptor has an invalid digest");
-    const url = ociProxyUrl(api, "/blob", parsed, { repo: parsed.repository, digest });
+    const url = relay
+        ? ociRelayUrl(relay, "/blob", parsed, { repo: parsed.repository, digest })
+        : registryUrl(parsed, "blobs/" + encodeURIComponent(digest));
     let res;
     try {
         res = await fetchImpl(url, {
@@ -338,7 +381,8 @@ async function downloadBlob(parsed, descriptor, token, opts) {
         });
     }
     catch (e) {
-        throw ociError("network_error", parsed.registry + " blob download failed for " + digest + ": " + (e && e.message ? e.message : String(e)));
+        const detail = e && e.message ? e.message : String(e);
+        throw ociError("network_error", relay ? parsed.registry + " blob download failed for " + digest + ": " + detail : corsHint(parsed, detail));
     }
     if (!res.ok) throw ociError("registry_error", parsed.registry + " blob request failed for " + digest + " (" + res.status + ")");
     const expectedSize = descriptor.size != null ? Number(descriptor.size) : Number(res.headers && res.headers.get ? res.headers.get("content-length") : 0) || 0;

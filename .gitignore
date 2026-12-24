@@ -2,11 +2,10 @@
 node_modules/
 console/node_modules/
 
-# local worker state + secrets
-.wrangler/
-.dev.vars
+# local environment files
 .env
 .env.local
+.dev.vars
 
 # generated console output (build with `npm run build`)
 /index.html

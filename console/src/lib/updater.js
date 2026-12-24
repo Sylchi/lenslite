@@ -15,8 +15,11 @@ export const APP_VERSION_CODE = 1;
 function defaultManifestUrl() {
     const origin = typeof location !== "undefined" && location.origin && location.origin !== "null"
         ? location.origin
-        : "https://lenslite.kensservices.workers.dev";
-    return origin.replace(/\/+$/, "") + "/updates/android.json";
+        : "https://sylchi.github.io";
+    const base = typeof import.meta !== "undefined" && import.meta.env && import.meta.env.BASE_URL
+        ? String(import.meta.env.BASE_URL)
+        : "/";
+    return origin.replace(/\/+$/, "") + base.replace(/\/+$/, "") + "/updates/android.json";
 }
 
 export const DEFAULT_UPDATER_CONFIG = {

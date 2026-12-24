@@ -3,7 +3,7 @@ plugins {
 }
 
 val lensliteUrl = (providers.gradleProperty("lensliteUrl").orNull
-    ?: "https://lenslite.kensservices.workers.dev/").trim()
+    ?: "https://sylchi.github.io/lenslite/").trim()
 
 android {
     namespace = "dev.lenslite.app"

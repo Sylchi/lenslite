@@ -1,19 +1,22 @@
 /* Fetch-based egress with Cilium FQDN policy + egress gateway policies.
  *
- * Outbound fetches go through a configurable HTTP relay (same-origin
- * /api/egress on the optional Worker, or a relay URL the user configures)
- * because static hosting has no backend and most origins do not send CORS
- * headers. Before any fetch, CiliumNetworkPolicy egress rules (toFQDNs and
- * toPorts/DNS matchPattern) are evaluated; CiliumEgressGatewayPolicy selects
- * a deterministic egress IP for matching destinations. Requests to loopback,
+ * Outbound fetches go directly from the browser by default; external origins
+ * must allow CORS for the static console origin. If an origin lacks CORS, the
+ * user may explicitly configure a CORS-capable HTTP relay URL in network
+ * settings; there is no built-in backend or Worker dependency. Before any
+ * fetch, CiliumNetworkPolicy egress rules (toFQDNs and toPorts/DNS
+ * matchPattern) are evaluated; CiliumEgressGatewayPolicy selects a
+ * deterministic egress IP for matching destinations. Requests to loopback,
  * link-local, RFC1918 or cloud metadata endpoints are rejected on the client
- * and again by the relay. This is a browser-native policy/fetch dataplane.
+ * (and by any configured relay). This is a browser-native policy/fetch
+ * dataplane.
  */
 import { uid, now } from "./core";
 import { S, save } from "./store";
 import { evaluateCiliumPolicy } from "./gateway";
 
-export const DEFAULT_EGRESS_RELAY = "/api/egress";
+/* No built-in relay: direct browser fetches are the default static-host path. */
+export const DEFAULT_EGRESS_RELAY = "";
 export const EGRESS_METHODS = Object.freeze(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]);
 const ALLOWED_PORTS = new Set([80, 443, 8080, 8443]);
 const iso = (ts) => new Date(ts || now()).toISOString();
@@ -121,7 +124,14 @@ export function evaluateEgress({ podLabels = { app: "browser" }, ns = "default",
     return { allowed: true, policy: policy.policy, reason: "allowed", egressIP, matchedPolicy };
 }
 
-/** Build and send a fetch-based egress request through the relay. */
+function configuredRelay(opts = {}) {
+    const raw = String(opts.relayUrl !== undefined ? opts.relayUrl : ((S.network && S.network.egressRelay) || "")).trim();
+    // Legacy "/api/egress" pointed at the removed Worker; never require it.
+    return !raw || raw === "/api/egress" ? "" : raw;
+}
+
+/** Build and send a fetch-based egress request (direct by default, or through
+ * an explicitly configured CORS-capable relay URL). */
 export async function fetchEgress(input, opts = {}) {
     const method = String(opts.method || "GET").toUpperCase();
     if (!EGRESS_METHODS.includes(method))
@@ -153,7 +163,7 @@ export async function fetchEgress(input, opts = {}) {
     const fetchImpl = opts.fetchImpl || globalThis.fetch;
     if (typeof fetchImpl !== "function")
         return { ok: false, status: 0, error: "network_unavailable", message: "fetch is unavailable" };
-    const relay = String(opts.relayUrl || (S.network && S.network.egressRelay) || DEFAULT_EGRESS_RELAY);
+    const relay = configuredRelay(opts);
     const headers = { ...(opts.headers || {}) };
     for (const [k, v] of Object.entries(headers)) {
         if (/^(host|connection|content-length|transfer-encoding|upgrade|proxy-|cookie|authorization)$/i.test(k) && !opts.allowSensitiveHeaders)
@@ -165,23 +175,31 @@ export async function fetchEgress(input, opts = {}) {
         headers["x-lenslite-egress-ip"] = policy.egressIP;
     if (url.hostname)
         headers["x-lenslite-egress-host"] = url.hostname;
+    const useRelay = opts.direct !== true && !!relay;
     let target;
-    if (opts.direct === true) target = url.href;
-    else target = relay + (relay.includes("?") ? "&" : "?") + "url=" + encodeURIComponent(url.href);
+    if (useRelay)
+        target = relay + (relay.includes("?") ? "&" : "?") + "url=" + encodeURIComponent(url.href);
+    else
+        target = url.href;
     let res;
     try {
         res = await fetchImpl(target, { method, headers, body: method === "GET" || method === "HEAD" ? undefined : opts.body, cache: "no-store", redirect: "follow", signal: opts.signal });
     }
     catch (e) {
-        return { ok: false, status: 0, error: "network_error", message: "egress fetch failed: " + (e && e.message ? e.message : String(e)) };
+        const detail = e && e.message ? e.message : String(e);
+        const hint = useRelay
+            ? "relay fetch failed: " + detail
+            : "direct browser fetch failed (network or missing CORS on " + url.origin + "): " + detail + ". Configure a CORS-capable egress relay if this origin cannot allow cross-origin requests.";
+        return { ok: false, status: 0, error: "network_error", message: hint };
     }
-    const out = { ok: res.ok, status: res.status, statusText: res.statusText || "", headers: res.headers, url: url.href, routedVia: opts.direct === true ? "direct" : "relay", policy: policy.policy || null, egressIP: policy.egressIP || null, egressPolicy: policy.matchedPolicy || null, response: res };
+    const out = { ok: res.ok, status: res.status, statusText: res.statusText || "", headers: res.headers, url: url.href, routedVia: useRelay ? "relay" : "direct", policy: policy.policy || null, egressIP: policy.egressIP || null, egressPolicy: policy.matchedPolicy || null, response: res };
     return out;
 }
 
 export function egressSummary() {
+    const relay = configuredRelay();
     return {
-        relay: (S.network && S.network.egressRelay) || DEFAULT_EGRESS_RELAY,
+        relay,
         fqdnPolicies: (S.ciliumNetworkPolicies || []).filter((p) => (p.spec?.egress || []).some((r) => r.toFQDNs?.length)).map((p) => p.name),
         egressPolicies: (S.ciliumEgressGatewayPolicies || []).map((p) => ({ name: p.name, egressIP: p.spec?.egressGateway?.egressIP || null, cidrs: p.spec?.destinationCIDRs || [] })),
     };

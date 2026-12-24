@@ -1,10 +1,12 @@
 /* Browser-side Web Push primitives for the Vision device doorbell.
  *
  * Web Push is only a doorbell: a peer encrypts a tiny signal for the receiving
- * browser's push subscription (RFC 8291, aes128gcm) and POSTs it through the
- * stateless Worker forwarder. The receiver's VAPID key material and subscription
- * travel inside the (user-owned) invite / join capability; the Worker never
- * stores keys, subscriptions or cluster state and cannot read the signal.
+ * browser's push subscription (RFC 8291, aes128gcm) and POSTs it directly to
+ * the browser's push service endpoint with VAPID authorization headers. No
+ * Worker, proxy or server stores keys, subscriptions or cluster state, and no
+ * plaintext leaves the browser in the encrypted payload. Push services differ
+ * in CORS support; when direct delivery is blocked the console falls back to
+ * the copy/paste or mesh-relay join path.
  */
 import { NATIVE_DEVICE_KEY, nativeSign } from "./native";
 import { hostRandomBytes } from "./host-entropy";
@@ -169,46 +171,88 @@ export async function inflateB64(data) {
     return textDecoder.decode(await streamThrough(fromB64url(data), "inflate"));
 }
 /* ============================================================
-   Delivery through the stateless Worker doorbell
+   Direct delivery to the browser's push service endpoint
    ============================================================ */
-export const DOORBELL_URL = "/api/push/doorbell";
+export const PUSH_HOST_SUFFIXES = Object.freeze([
+    "fcm.googleapis.com",
+    "android.googleapis.com",
+    "push.services.mozilla.com",
+    "push.apple.com",
+    "notify.windows.com",
+]);
+export function allowedPushEndpoint(endpoint) {
+    try {
+        const url = new URL(endpoint);
+        if (url.protocol !== "https:") return false;
+        if (url.username || url.password) return false;
+        if (url.port && url.port !== "443") return false;
+        const host = url.hostname.toLowerCase().replace(/\.$/, "");
+        return PUSH_HOST_SUFFIXES.some((suffix) => host === suffix || host.endsWith("." + suffix));
+    }
+    catch {
+        return false;
+    }
+}
 export async function deliverPush(capability, signal, opts = {}) {
     if (!capability || !capability.endpoint || !capability.keys || !capability.vapid)
-        return { ok: false, error: "recipient has no push capability" };
+        return { ok: false, code: "no_capability", error: "recipient has no push capability" };
+    const endpoint = String(capability.endpoint);
+    if (!allowedPushEndpoint(endpoint)) {
+        let host = "";
+        try { host = new URL(endpoint).hostname; } catch { /* invalid endpoint */ }
+        return {
+            ok: false,
+            code: "unsupported_push_host",
+            error: "Push endpoint host " + (host || "(invalid)") + " is not supported for direct browser delivery; use browser-local notifications or the copy/paste fallback",
+        };
+    }
     const envelope = { t: "lenslite", v: 1, id: randomId("push", 8), sentAt: Date.now(), signal };
     const plain = textEncoder.encode(JSON.stringify(envelope));
     if (plain.length > MAX_PUSH_PLAINTEXT)
-        return { ok: false, error: "signal too large for one push (" + plain.length + " bytes)" };
+        return { ok: false, code: "payload_too_large", error: "signal too large for one push (" + plain.length + " bytes)" };
     let encrypted;
     let jwt;
     try {
-        encrypted = await encryptPushPayload({ endpoint: capability.endpoint, keys: capability.keys }, plain);
-        jwt = await signVapidJwt(capability.vapid, capability.endpoint);
+        encrypted = await encryptPushPayload({ endpoint, keys: capability.keys }, plain);
+        jwt = await signVapidJwt(capability.vapid, endpoint);
     }
     catch (e) {
-        return { ok: false, error: e && e.message ? e.message : String(e) };
+        return { ok: false, code: "encrypt_failed", error: e && e.message ? e.message : String(e) };
     }
+    const ttlRaw = parseInt(opts.ttl ?? 600, 10);
+    const ttl = Math.max(0, Math.min(2419200, Number.isFinite(ttlRaw) ? ttlRaw : 600));
+    const urgency = ["very-low", "low", "normal", "high"].includes(opts.urgency) ? opts.urgency : "normal";
+    let res;
     try {
-        const res = await fetch(DOORBELL_URL, {
+        res = await fetch(endpoint, {
             method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({
-                endpoint: capability.endpoint,
-                token: jwt,
-                publicKey: capability.vapid.publicKey,
-                body: toB64url(encrypted),
-                ttl: opts.ttl ?? 600,
-                urgency: opts.urgency ?? "normal",
-            }),
+            headers: {
+                authorization: "vapid t=" + jwt + ", k=" + capability.vapid.publicKey,
+                "content-encoding": "aes128gcm",
+                "content-type": "application/octet-stream",
+                ttl: String(ttl),
+                urgency,
+            },
+            body: encrypted,
+            mode: "cors",
+            cache: "no-store",
+            credentials: "omit",
         });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok || !data.ok)
-            return { ok: false, error: data.error || "doorbell returned " + res.status };
-        return { ok: true, bytes: encrypted.length };
     }
     catch (e) {
-        return { ok: false, error: e && e.message ? e.message : String(e) };
+        const detail = e && e.message ? e.message : String(e);
+        let host = "";
+        try { host = new URL(endpoint).hostname; } catch { /* ignore */ }
+        return {
+            ok: false,
+            code: "push_delivery_blocked",
+            error: "Direct push delivery to " + (host || endpoint) + " failed (network error or missing CORS on the push service): " + detail + ". Use browser-local notifications or the copy/paste fallback",
+        };
     }
+    try { await res.text(); } catch { /* drain or ignore unreadable body */ }
+    if (res.status === 200 || res.status === 201 || res.status === 202)
+        return { ok: true, status: res.status, bytes: encrypted.length };
+    return { ok: false, code: "push_rejected", status: res.status, error: "Push service rejected the message (" + res.status + ")" };
 }
 /* ============================================================
    Service worker registration + push subscription

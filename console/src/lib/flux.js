@@ -3,11 +3,13 @@
  * Implements the Flux v1/v2 CRDs (source.toolkit.fluxcd.io, kustomize.toolkit.fluxcd.io,
  * helm.toolkit.fluxcd.io) over the console cluster state:
  *   - GitRepository: resolves GitHub / GitLab / generic tarball archive URLs,
- *     fetches through the cluster egress relay (or direct when allowed), verifies
- *     the archive checksum with WebCrypto SHA-256 and extracts it with the same
- *     browser-native gunzip/tar decoder used for OCI layers.
- *   - OCIRepository: pulls OCI artifacts from docker.io / ghcr.io / quay.io via
- *     the same-origin /api/oci proxy, verifying manifest and layer digests.
+ *     fetches directly from the browser (or through an explicitly configured
+ *     CORS-capable egress relay), verifies the archive checksum with WebCrypto
+ *     SHA-256 and extracts it with the same browser-native gunzip/tar decoder
+ *     used for OCI layers.
+ *   - OCIRepository: pulls OCI artifacts directly from docker.io / ghcr.io /
+ *     quay.io in the browser (or through an explicitly configured CORS-capable
+ *     OCI relay), verifying manifest and layer digests.
  *   - HelmRepository / HelmChart: fetch index.yaml and chart archives.
  *   - Kustomization: builds overlays (resources, bases, patches, strategic merge,
  *     JSON6902, generators, namePrefix/nameSuffix, namespace, commonLabels,
@@ -24,7 +26,7 @@
 import * as yaml from "js-yaml";
 import { uid, now } from "./core";
 import { S, save } from "./store";
-import { sha256Hex, gunzipLayer, extractTar, parseDockerRef } from "./oci";
+import { sha256Hex, gunzipLayer, extractTar, parseDockerRef, OCI_REGISTRIES } from "./oci";
 import { fetchEgress } from "./egress";
 
 const iso = (ts) => new Date(ts || now()).toISOString();
@@ -598,7 +600,8 @@ async function unpackSourceArchive(bytes) {
 }
 
 /* ============================================================
-   Source fetch through the egress relay
+   Source fetch through egress policy (direct browser fetch by
+   default; an optional relay is used only when explicitly set)
    ============================================================ */
 async function fetchFluxBytes(url, opts = {}) {
     let res;
@@ -791,7 +794,7 @@ async function reconcileGitRepository(repo, opts) {
 }
 
 /* ============================================================
-   OCIRepository fetch through /api/oci
+   OCIRepository direct browser fetch (optional explicit relay)
    ============================================================ */
 const OCI_ARTIFACT_ACCEPT = [
     "application/vnd.oci.image.manifest.v1+json",
@@ -814,10 +817,13 @@ function ociEndpoint(apiBase, endpoint, parsed, params) {
     for (const [k, v] of Object.entries(params || {})) if (v != null && v !== "") q.set(k, String(v));
     return apiBase + endpoint + "?" + q.toString();
 }
+function fluxOciCorsHint(parsed, detail) {
+    return parsed.registry + " direct browser request failed (network error or missing CORS headers): " + detail + ". Configure a CORS-capable OCI relay if direct registry access is blocked.";
+}
 export async function pullOciArtifact(spec = {}, opts = {}) {
     const parsed = parseOciSourceUrl(spec.url);
     const ref = spec.ref || {};
-    if (ref.semver) throw fluxErr("unsupported_ref", "OCIRepository semver selection is not supported by the /api/oci proxy; use ref.tag or ref.digest");
+    if (ref.semver) throw fluxErr("unsupported_ref", "OCIRepository semver selection is not supported in the browser; use ref.tag or ref.digest");
     let reference;
     if (ref.digest) {
         if (!/^sha256:[a-f0-9]{64}$/.test(String(ref.digest).toLowerCase())) throw fluxErr("invalid_ref", "OCIRepository spec.ref.digest must be sha256 followed by 64 hex characters");
@@ -827,16 +833,35 @@ export async function pullOciArtifact(spec = {}, opts = {}) {
     else reference = parsed.tag || "latest";
     const fetchImpl = opts.fetchImpl || globalThis.fetch;
     if (typeof fetchImpl !== "function") throw fluxErr("network_error", "fetch is unavailable");
-    const apiBase = opts.ociApiBase || "/api/oci";
-    const tokenUrl = ociEndpoint(apiBase, "/token", parsed, { repo: parsed.repository });
-    let res = await fetchImpl(tokenUrl, { headers: { accept: "application/json" }, cache: "no-store" });
+    const reg = OCI_REGISTRIES[parsed.registry];
+    if (!reg) throw fluxErr("unsupported_registry", "Unsupported registry " + parsed.registry);
+    const relayBase = String(opts.ociApiBase || opts.ociRelay || opts.apiBase || "").trim().replace(/\/+$/, "");
+    const tokenUrl = relayBase
+        ? ociEndpoint(relayBase, "/token", parsed, { repo: parsed.repository })
+        : reg.authUrl + "?" + new URLSearchParams({ service: reg.service, scope: "repository:" + parsed.repository + ":pull" }).toString();
+    let res;
+    try {
+        res = await fetchImpl(tokenUrl, { headers: { accept: "application/json" }, cache: "no-store" });
+    }
+    catch (e) {
+        const detail = errorMessage(e);
+        throw fluxErr("network_error", relayBase ? parsed.registry + " token request failed: " + detail : fluxOciCorsHint(parsed, detail));
+    }
     if (!res.ok) throw fluxErr("registry_error", parsed.registry + " token request failed (" + res.status + ")");
     let tokenBody;
     try { tokenBody = await res.json(); } catch { throw fluxErr("registry_error", "OCI token response was not JSON"); }
     const token = tokenBody && (tokenBody.token || tokenBody.access_token);
     if (!token) throw fluxErr("registry_error", "OCI token response had no token");
-    const manifestUrl = ociEndpoint(apiBase, "/manifest", parsed, { repo: parsed.repository, ref: reference });
-    res = await fetchImpl(manifestUrl, { headers: { authorization: "Bearer " + token, accept: OCI_ARTIFACT_ACCEPT }, cache: "no-store" });
+    const manifestUrl = relayBase
+        ? ociEndpoint(relayBase, "/manifest", parsed, { repo: parsed.repository, ref: reference })
+        : reg.registryUrl + "/v2/" + parsed.repository + "/manifests/" + encodeURIComponent(reference);
+    try {
+        res = await fetchImpl(manifestUrl, { headers: { authorization: "Bearer " + token, accept: OCI_ARTIFACT_ACCEPT }, cache: "no-store" });
+    }
+    catch (e) {
+        const detail = errorMessage(e);
+        throw fluxErr("network_error", relayBase ? parsed.registry + " manifest request failed: " + detail : fluxOciCorsHint(parsed, detail));
+    }
     const manifestBytes = new Uint8Array(await res.arrayBuffer());
     if (!res.ok) {
         const detail = decodeUtf8(manifestBytes).slice(0, 200);
@@ -858,8 +883,16 @@ export async function pullOciArtifact(spec = {}, opts = {}) {
     const layer = layers.find((l) => /tar\+gzip|tgz|gzip/i.test(String(l.mediaType || ""))) || layers[0];
     if (!layer.digest || !/^sha256:[a-f0-9]{64}$/i.test(String(layer.digest)))
         throw fluxErr("invalid_manifest", "OCI artifact layer digest is invalid");
-    const blobUrl = ociEndpoint(apiBase, "/blob", parsed, { repo: parsed.repository, digest: layer.digest });
-    res = await fetchImpl(blobUrl, { headers: { authorization: "Bearer " + token }, cache: "no-store" });
+    const blobUrl = relayBase
+        ? ociEndpoint(relayBase, "/blob", parsed, { repo: parsed.repository, digest: layer.digest })
+        : reg.registryUrl + "/v2/" + parsed.repository + "/blobs/" + encodeURIComponent(layer.digest);
+    try {
+        res = await fetchImpl(blobUrl, { headers: { authorization: "Bearer " + token }, cache: "no-store" });
+    }
+    catch (e) {
+        const detail = errorMessage(e);
+        throw fluxErr("network_error", relayBase ? parsed.registry + " blob request failed: " + detail : fluxOciCorsHint(parsed, detail));
+    }
     if (!res.ok) throw fluxErr("registry_error", parsed.display + " blob fetch failed (" + res.status + ")");
     const blob = new Uint8Array(await res.arrayBuffer());
     const blobHex = await sha256Hex(blob);

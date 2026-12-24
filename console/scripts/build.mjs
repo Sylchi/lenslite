@@ -162,7 +162,7 @@ copyFileSync(join(dist, "index.html"), out);
 publishAssets(join(outDir, "assets"));
 writeFileSync(join(outDir, "_headers"), headers);
 
-/* Cloudflare Worker static assets folder (worker.js serves it with COOP/COEP). */
+/* Static-host assets folder published alongside GitHub Pages/root entry. */
 const pub = join(repoRoot, "public");
 mkdirSync(pub, { recursive: true });
 copyFileSync(join(dist, "index.html"), join(pub, "index.html"));
@@ -173,6 +173,7 @@ rmSync(join(pub, "images"), { recursive: true, force: true });
 writeFileSync(join(pub, "_headers"), headers);
 if (existsSync(join(root, "public/sw.js"))) {
   copyFileSync(join(root, "public/sw.js"), join(pub, "sw.js"));
+  copyFileSync(join(root, "public/sw.js"), join(outDir, "sw.js"));
 }
 
 /* Full-system Linux VM runtime (unkernel WASM + JS SDK) served same-origin

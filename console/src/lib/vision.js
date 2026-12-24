@@ -151,7 +151,7 @@ export function buildVisionGraph() {
             kind: "git",
             label: "Git",
             sub: connected ? (git.repo || "repository") + (git.branch ? "@" + git.branch : "") : "not connected",
-            meta: "Git mirror · " + (connected ? (git.repo || "repository") + " · " + (git.branch || "main") : "OAuth not connected"),
+            meta: "Git mirror · " + (connected ? (git.repo || "repository") + " · " + (git.branch || "main") : "GitHub token not configured"),
             badge: connected ? "sync" : "",
             clusterId: gcid,
         });

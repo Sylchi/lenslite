@@ -364,7 +364,7 @@ export const S = createMutable({
     helmCharts: [],
     kustomizations: [],
     helmReleases: [],
-    network: { egressRelay: "/api/egress" },
+    network: { egressRelay: "" },
     apiAudit: [],
     mesh: {
         url: DEFAULT_MESH_URL,
@@ -625,7 +625,7 @@ export function serialize() {
         helmCharts: JSON.parse(JSON.stringify(S.helmCharts || [])),
         kustomizations: JSON.parse(JSON.stringify(S.kustomizations || [])),
         helmReleases: JSON.parse(JSON.stringify(S.helmReleases || [])),
-        network: JSON.parse(JSON.stringify(S.network || { egressRelay: "/api/egress" })),
+        network: JSON.parse(JSON.stringify(S.network || { egressRelay: "" })),
         apiAudit: JSON.parse(JSON.stringify((S.apiAudit || []).slice(0, 100))),
         mesh: {
             url: S.mesh.url,
@@ -1445,7 +1445,10 @@ export function applyLoaded(data) {
     S.helmCharts = Array.isArray(data.helmCharts) ? JSON.parse(JSON.stringify(data.helmCharts)) : [];
     S.kustomizations = Array.isArray(data.kustomizations) ? JSON.parse(JSON.stringify(data.kustomizations)) : [];
     S.helmReleases = Array.isArray(data.helmReleases) ? JSON.parse(JSON.stringify(data.helmReleases)) : [];
-    S.network = { egressRelay: data.network && typeof data.network.egressRelay === "string" && data.network.egressRelay ? data.network.egressRelay : "/api/egress" };
+    S.network = { egressRelay: (() => {
+            const relay = data.network && typeof data.network.egressRelay === "string" ? data.network.egressRelay.trim() : "";
+            return relay && relay !== "/api/egress" ? relay : "";
+        })() };
     S.apiAudit = Array.isArray(data.apiAudit) ? data.apiAudit.slice(0, 100) : [];
     const m = data.mesh || {};
     S.mesh = Object.assign(S.mesh, {

@@ -49,19 +49,15 @@
                 <data android:scheme="lenslite" android:host="join" />
             </intent-filter>
 
-            <!-- Invite links such as https://lenslite.kensservices.workers.dev/#join=LL1.… -->
+            <!-- Invite links such as https://sylchi.github.io/lenslite/#join=LL1.… -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data
                     android:scheme="https"
-                    android:host="lenslite.kensservices.workers.dev"
-                    android:path="/" />
-                <data
-                    android:scheme="https"
-                    android:host="lenslite.kensservices.workers.dev"
-                    android:path="/index.html" />
+                    android:host="sylchi.github.io"
+                    android:pathPrefix="/lenslite/" />
             </intent-filter>
 
             <!-- Android share sheet: share an invite link or LL1. code into LensLite. -->

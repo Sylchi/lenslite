@@ -1,5 +1,5 @@
 import { For, Show, createMemo, createSignal, onMount } from "solid-js";
-import { gitInfo, gitBusy, refreshGitSession, startGitOAuth, gitLogout, gitRepo, gitTree, gitCommits, gitReadFileBytes, gitCommit, } from "@/lib/git";
+import { gitInfo, gitConfig, gitBusy, saveGitConfig, refreshGitSession, gitLogout, gitRepo, gitTree, gitCommits, gitReadFileBytes, gitCommit, } from "@/lib/git";
 import { toast } from "@/lib/toast";
 import { bytes } from "@/lib/core";
 import { PageHeader, CardBox, HelpPopover, TimeAgo, CopyButton, inputCls, textareaCls, labelCls } from "@/components/common";
@@ -37,9 +37,34 @@ export function GitView() {
     const [commitContent, setCommitContent] = createSignal("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cluster-state\n  namespace: default\ndata:\n  managedBy: lenslite\n  note: edit and commit from the Git view\n");
     const [committing, setCommitting] = createSignal(false);
     const [lastCommit, setLastCommit] = createSignal(null);
+    const [tokenInput, setTokenInput] = createSignal("");
+    const [repoInput, setRepoInput] = createSignal(gitConfig().repo || "Sylchi/lenslite");
+    const [branchInput, setBranchInput] = createSignal(gitConfig().branch || "main");
+    const [savingConfig, setSavingConfig] = createSignal(false);
     const info = gitInfo;
     const connected = () => Boolean(info()?.connected);
-    const configured = () => Boolean(info()?.configured);
+    async function connect() {
+        if (savingConfig())
+            return;
+        setSavingConfig(true);
+        try {
+            const next = await saveGitConfig({ token: tokenInput().trim(), repo: repoInput().trim(), branch: branchInput().trim() || "main" });
+            if (next && next.connected) {
+                setTokenInput("");
+                toast("Connected to GitHub as " + (next.login || "user") + " (" + next.repo + ")", "ok");
+                await loadAll(false);
+            }
+            else {
+                toast((next && next.message) || "GitHub connection failed", "err");
+            }
+        }
+        catch (err) {
+            toast("GitHub connection failed: " + (err && err.message ? err.message : String(err)), "err");
+        }
+        finally {
+            setSavingConfig(false);
+        }
+    }
     const files = createMemo(() => {
         const q = fileQuery().trim().toLowerCase();
         const all = (tree()?.entries || []).filter((e) => e.type === "blob");
@@ -148,15 +173,10 @@ export function GitView() {
         }
     }
     return (<div class="mx-auto w-full max-w-[1400px] px-4 py-5 lg:px-6">
-      <PageHeader title="Git" sub={<>GitHub OAuth and repository-backed cluster state — manifests, snapshots and committed file history live in Git and are loaded on demand.</>} actions={<>
+      <PageHeader title="Git" sub={<>Browser-local GitHub mirroring and repository-backed cluster state — requests go directly to api.github.com with a personal access token stored only in this browser.</>} actions={<>
             <Button variant="outline" size="sm" disabled={loading()} onClick={() => void loadAll(true)}>
               <RefreshCw class={"size-3.5 " + (loading() ? "animate-spin" : "")}/>Refresh
             </Button>
-            <Show when={!connected()}>
-              <Button size="sm" disabled={!configured() || gitBusy()} onClick={() => startGitOAuth()}>
-                <Github class="size-3.5"/>Connect GitHub
-              </Button>
-            </Show>
             <Show when={connected()}>
               <Button variant="outline" size="sm" onClick={() => void disconnect()}>
                 <LogOut class="size-3.5"/>Disconnect
@@ -169,52 +189,62 @@ export function GitView() {
           {/* Connection */}
           <CardBox title={<span class="flex items-center gap-2">
                 <Github class="size-3.5 text-foreground"/>
-                GitHub OAuth
+                GitHub connection
                 <Show when={connected()} fallback={<Badge variant="outline" class="h-5 px-1.5 text-[10px] text-muted-foreground">Not connected</Badge>}>
                   <Badge variant="outline" class="h-5 gap-1.5 border-emerald-500/25 bg-emerald-500/10 px-1.5 text-[10px] text-emerald-300">
                     <span class="h-1.5 w-1.5 rounded-full bg-emerald-400"/>Connected
                   </Badge>
                 </Show>
-              </span>} right={<HelpPopover title="Worker OAuth + sealed cookie" label="How Git auth works">
+              </span>} right={<HelpPopover title="Browser-local GitHub token" label="How Git auth works">
                 <p>
-                  The Vision Worker completes GitHub's authorization code flow (PKCE + state) with the OAuth app
-                  credentials. The access token is returned to your browser inside an AES-GCM sealed, HttpOnly cookie
-                  scoped to <span class="font-mono text-foreground/80">/api/git</span> — JavaScript never reads it and the
-                  Worker stores no session state.
+                  The Git view calls <span class="font-mono text-foreground/80">https://api.github.com</span> directly
+                  from this browser tab. There is no Worker, OAuth callback or proxy involved.
                 </p>
                 <p class="mt-2">
-                  The Git view calls the Worker's Git Data API endpoints to read trees, fetch optional WASI image mirrors on demand, and
-                  commit manifests or state snapshots directly to the repository.
+                  Create a fine-grained or classic personal access token with <span class="font-mono text-foreground/80">Contents</span>{" "}
+                  read/write access for the target repository, paste it below and connect. The token is stored in this
+                  browser's <span class="font-mono text-foreground/80">localStorage</span> and is sent only to GitHub.
                 </p>
               </HelpPopover>}>
             <div class="space-y-3 p-4">
-              <Show when={!configured()}>
-                <div class="flex items-start gap-2.5 rounded-lg border border-amber-500/25 bg-amber-500/10 p-3 text-[11.5px] leading-relaxed text-amber-200">
-                  <Info class="mt-0.5 size-4 shrink-0"/>
+              <Show when={!connected()}>
+                <div class="flex items-start gap-2.5 rounded-lg border border-border bg-background/40 p-3 text-[11.5px] leading-relaxed text-muted-foreground">
+                  <Info class="mt-0.5 size-4 shrink-0 text-blue-400"/>
                   <div>
-                    <div class="font-medium text-amber-100">GitHub OAuth is not configured on this Worker</div>
+                    <div class="font-medium text-foreground">{info()?.message || "Add a GitHub personal access token to connect."}</div>
                     <div class="mt-0.5">
-                      {info()?.message || "Set GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET as Worker secrets, then reload."}
+                      Requests go straight to <span class="font-mono text-foreground/80">api.github.com</span> from the browser.
+                      No account data is sent to a Vision server; this static console has no backend.
                     </div>
+                    <Show when={info()?.expired}>
+                      <div class="mt-1 text-amber-300">GitHub rejected the previous token — enter a new one to reconnect.</div>
+                    </Show>
                   </div>
                 </div>
               </Show>
 
-              <Show when={configured() && !connected()}>
-                <div class="flex flex-col gap-3 rounded-lg border border-border bg-background/40 p-3 sm:flex-row sm:items-center sm:justify-between">
-                  <div class="min-w-0 text-[11.5px] leading-relaxed text-muted-foreground">
-                    <div class="text-[12.5px] font-medium text-foreground">Connect your GitHub account</div>
-                    <div class="mt-0.5">
-                      Authorize the app once to grant repository access to{" "}
-                      <span class="font-mono text-foreground/80">{info()?.repo || "Sylchi/lenslite"}</span>. The token stays in the
-                      sealed HttpOnly cookie and renews through the Worker when needed.
-                    </div>
-                    <Show when={info()?.expired}>
-                      <div class="mt-1 text-amber-300">Your previous Git session expired — reconnect to continue.</div>
-                    </Show>
+              <Show when={!connected()}>
+                <div class="grid gap-3 sm:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_minmax(0,0.7fr)]">
+                  <div>
+                    <label class={labelCls}>Personal access token</label>
+                    <input type="password" class={inputCls + " font-mono text-[11px]"} value={tokenInput()} onInput={(e) => setTokenInput(e.currentTarget.value)} placeholder="ghp_… or github_pat_…" aria-label="GitHub personal access token" autocomplete="off" spellcheck={false} disabled={savingConfig()}/>
                   </div>
-                  <Button size="sm" class="shrink-0" onClick={() => startGitOAuth()}>
-                    <LogIn class="size-3.5"/>Sign in with GitHub
+                  <div>
+                    <label class={labelCls}>Repository</label>
+                    <input class={inputCls + " font-mono text-[11px]"} value={repoInput()} onInput={(e) => setRepoInput(e.currentTarget.value)} placeholder="owner/name" aria-label="GitHub repository" autocomplete="off" spellcheck={false} disabled={savingConfig()}/>
+                  </div>
+                  <div>
+                    <label class={labelCls}>Branch</label>
+                    <input class={inputCls + " font-mono text-[11px]"} value={branchInput()} onInput={(e) => setBranchInput(e.currentTarget.value)} placeholder="main" aria-label="Git branch" autocomplete="off" spellcheck={false} disabled={savingConfig()}/>
+                  </div>
+                </div>
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="text-[11px] leading-relaxed text-muted-foreground">
+                    Stored locally in this browser only. Fine-grained tokens need read/write access to repository contents.
+                  </div>
+                  <Button size="sm" disabled={!tokenInput().trim() || savingConfig() || gitBusy()} onClick={() => void connect()}>
+                    <LogIn class="size-3.5"/>
+                    {savingConfig() || gitBusy() ? "Connecting…" : "Connect GitHub"}
                   </Button>
                 </div>
               </Show>
@@ -262,18 +292,16 @@ export function GitView() {
                 <div class="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[11px] text-muted-foreground">
                   <span class="inline-flex items-center gap-1.5">
                     <ShieldCheck class="size-3.5 text-emerald-400"/>
-                    Token sealed in HttpOnly cookie (<span class="font-mono">/api/git</span>)
+                    Token stored in this browser's <span class="font-mono">localStorage</span>
                   </span>
                   <span class="inline-flex items-center gap-1.5">
                     <KeyRound class="size-3.5 text-blue-400"/>
-                    Worker stores no session state
+                    Direct browser requests to <span class="font-mono">api.github.com</span>
                   </span>
-                  <Show when={info()?.canRefresh}>
-                    <span class="inline-flex items-center gap-1.5">
-                      <RefreshCw class="size-3.5 text-violet-400"/>
-                      Refresh token available
-                    </span>
-                  </Show>
+                  <span class="inline-flex items-center gap-1.5">
+                    <Lock class="size-3.5 text-violet-400"/>
+                    No backend or cookie session
+                  </span>
                 </div>
               </Show>
             </div>
@@ -324,7 +352,7 @@ export function GitView() {
                   <Show when={preview()} fallback={<div class="flex h-full min-h-[160px] flex-col items-center justify-center gap-1.5 p-6 text-center text-[11.5px] text-muted-foreground">
                         <FileText class="size-5 opacity-50"/>
                         <span>Select a file to preview its committed content.</span>
-                        <span class="text-[10.5px] text-muted-foreground/70">Fetched through /api/git/file — nothing is preloaded until you open it.</span>
+                        <span class="text-[10.5px] text-muted-foreground/70">Fetched directly from GitHub when you open a file — nothing is preloaded.</span>
                       </div>}>
                     {(p) => (<div class="min-w-0">
                         <div class="flex flex-wrap items-center gap-2 border-b border-border/60 px-3 py-2">
@@ -382,7 +410,7 @@ export function GitView() {
               </div>
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <div class="text-[11px] text-muted-foreground">
-                  Commits create blobs, a tree and a commit on GitHub through the Worker using your sealed session cookie.
+                  Commits create blobs, a tree and a commit directly on GitHub using your browser-local token.
                 </div>
                 <Button size="sm" disabled={!connected() || committing()} onClick={() => void doCommit()}>
                   <GitCommitVertical class="size-3.5"/>

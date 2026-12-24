@@ -30,6 +30,7 @@ import { DEFAULT_EGRESS_RELAY, parseCidr, ipInCidrs, isDisallowedEgressHost, nor
 import { normalizeFcmIngress, reconcileFcmIngresses, parseFcmMessage, verifyFcmJwt, ingestFcmMessage, handleFcmPushPayload, fcmSummary } from "../src/lib/fcm";
 import { applyAccessDoc, kubeApi, ensureAccessDefaults, primaryAdminToken, allApiResources } from "../src/lib/kubeapi";
 import { normalizeGitRepository, normalizeOciRepository, normalizeHelmRepository, normalizeHelmChart, normalizeKustomization, normalizeHelmRelease, reconcileFlux, fluxSummary, clearFluxCache, buildKustomization, selectSemverVersion, parseFluxDuration } from "../src/lib/flux";
+import { GIT_API, GIT_STORAGE_KEY, gitCommit, gitConfig, gitLogout, gitReadFileBytes, gitTree, refreshGitSession, saveGitConfig } from "../src/lib/git";
 import { TAB_HEARTBEAT_INTERVAL_MS, TAB_MAX_GAP_MS, TAB_MICROS_PER_MS, HARDWARE_BUSES, SERVICE_KINDS, SERVICE_KIND_IDS, PRICE_UNITS, normalizeWebGPUAdapter, webgpuCapabilitySummary, selectComputeBackend, planWebGPUCompute, normalizeCapabilities, normalizeAttestationClaims, normalizeAttestationEvidence, createAttestationChallenge, validateAttestationChallenge, validateAttestationShape, createAttestationRecord, verifyAttestation, attestationSigningString, availabilityEarnedMicros, accrueTabTime, createAvailabilityReceipt, verifyAvailabilityReceipt, verifyAvailabilityChain, availabilitySigningString, normalizeServiceKind, normalizeServiceName, normalizeHostname, normalizePricing, createServiceRecord, verifyServiceRecord, serviceSigningString, normalizeMailAddress, parseMailAddress, mailboxAddress, createMailMessage, verifyMailMessage, mailSigningString, contentTypeForPath, normalizeWebsiteFilePath, normalizeWebsiteFiles, resolveWebsiteRequest, createDatabaseState, databasePut, databaseGet, databaseDelete, databaseQuery, databaseStats } from "../src/lib/marketplace-core";
 import { setMarketplaceTransport, ensureMarketplaceState, startMarketplaceTab, stopMarketplaceTab, heartbeatMarketplaceTab, verifyAvailabilityChainLocal, detectWebGPU, selectLocalComputeBackend, runComputeJob, probeHardware, beginAttestation, attestHardware, verifyLocalAttestation, joinHardware, publishMarketplaceService, hostWebsite, removeWebsite, resolveMarketplaceRequest, dispatchMarketplaceRequest, marketplaceInternalFetch, registerMarketplaceGatewayHandler, hostEmail, sendMailMessage, deliverMailMessage, verifyMailbox, hostPhone, hostDatabase, databasePutDoc, databaseGetDoc, databaseDeleteDoc, queryDatabase, databaseStatsFor, handleMarketplacePeerFrame, refreshMarketplaceRecords, initMarketplace, stopMarketplace, resetMarketplaceForTests, marketplaceSummary } from "../src/lib/marketplace";
 const root = process.env.LENSLITE_ROOT || process.cwd();
@@ -1203,7 +1204,6 @@ await test("Vision interactive views, prompt controls and browser data engine st
     const view = readFileSync(join(root, "console/src/views/Vision.jsx"), "utf8");
     const mongo = readFileSync(join(root, "console/src/lib/mongo-vision.js"), "utf8");
     const data = readFileSync(join(root, "console/src/lib/vision-data.js"), "utf8");
-    const worker = readFileSync(join(root, "worker.js"), "utf8");
     const css = readFileSync(join(root, "console/src/app.css"), "utf8");
     const readme = readFileSync(join(root, "README.md"), "utf8");
     const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
@@ -1223,9 +1223,9 @@ await test("Vision interactive views, prompt controls and browser data engine st
     assert.match(mongo, /fetchVisionGraph/);
     assert.match(mongo, /fetchVisionPlaces/);
     assert.doesNotMatch(mongo, /127\.0\.0\.1:8790|visionApi|requestJson|\/api\/mongo/);
-    assert.doesNotMatch(worker, /VISION_MONGO_BRIDGE|\/api\/mongo/);
-    assert.match(worker, /url\.pathname\.startsWith\("\/api\/"\)/);
-    assert.doesNotMatch(JSON.stringify(pkg.scripts), /bridge/);
+    assert.ok(!existsSync(join(root, "worker.js")), "no Worker runtime is bundled");
+    assert.doesNotMatch(data, /\/api\/mongo|VISION_MONGO_BRIDGE/);
+    assert.doesNotMatch(JSON.stringify(pkg.scripts), /bridge|wrangler/);
     assert.match(mongo, /export const VISION_LAYERS/);
     assert.match(mongo, /export function projectGeo/);
     assert.match(mongo, /export function projectUnit/);
@@ -3280,19 +3280,22 @@ async function buildOciFixture(opts = {}) {
     const jsonResp = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json" } });
     const fetchImpl = async (url, init = {}) => {
         const u = new URL(String(url), "http://local.test");
-        calls.push({ url: String(url), path: u.pathname, search: u.search, headers: init.headers || {} });
-        if (u.pathname === "/api/oci/token") {
+        const tokenKind = (u.pathname === "/token" || u.pathname === "/v2/auth") ? "token"
+            : /\/manifests\//.test(u.pathname) ? "manifest"
+            : /\/blobs\//.test(u.pathname) ? "blob" : "other";
+        calls.push({ url: String(url), origin: u.origin, path: u.pathname, search: u.search, kind: tokenKind, headers: init.headers || {} });
+        if (tokenKind === "token") {
             if (opts.tokenReject) throw new Error("offline token");
             if (opts.tokenStatus) return jsonResp({ message: "nope" }, opts.tokenStatus);
             if (opts.tokenEmpty) return jsonResp({});
             if (opts.tokenBadJson) return new Response("<html>", { status: 200 });
             return jsonResp(opts.accessToken ? { access_token: opts.token || "tok-abc" } : { token: opts.token || "tok-abc" });
         }
-        if (u.pathname === "/api/oci/manifest") {
+        if (tokenKind === "manifest") {
             if (opts.manifestReject) throw new Error("offline manifest");
             if (opts.badManifestJson) return new Response("{not json", { status: 200 });
             if (opts.manifestStatus) return jsonResp({ message: opts.manifestMessage || "manifest error" }, opts.manifestStatus);
-            const ref = u.searchParams.get("ref");
+            const ref = decodeURIComponent(u.pathname.split("/manifests/")[1] || "");
             let bytes, digest;
             if (ref === manifestDigest) {
                 bytes = manifestBytes;
@@ -3305,10 +3308,10 @@ async function buildOciFixture(opts = {}) {
             if (opts.forceManifestDigest) digest = opts.forceManifestDigest;
             return new Response(bytes, { status: 200, headers: { "content-type": "application/json", "docker-content-digest": digest } });
         }
-        if (u.pathname === "/api/oci/blob") {
+        if (tokenKind === "blob") {
             if (opts.blobReject) throw new Error("offline blob");
             if (opts.blobStatus) return jsonResp({ message: "blob error" }, opts.blobStatus);
-            const d = u.searchParams.get("digest");
+            const d = decodeURIComponent(u.pathname.split("/blobs/")[1] || "");
             if (opts.tamperBlobDigest === d) return new Response(new Uint8Array([1, 2, 3]), { status: 200 });
             const b = blobs.get(d);
             if (!b) return new Response("missing blob", { status: 404 });
@@ -3418,21 +3421,26 @@ await test("OCI pull resolves an arm64 index, verifies digests and caches blobs 
     });
     assert.equal(rec.totalSize, fx.layerBytes.length);
     assert.ok(rec.pulledAt > 0);
-    const tokenCall = fx.calls.find((c) => c.path === "/api/oci/token");
-    assert.ok(tokenCall.url.includes("repo=library%2Fnginx"));
+    const tokenCall = fx.calls.find((c) => c.kind === "token");
+    assert.ok(tokenCall.url.startsWith("https://auth.docker.io/token?"));
+    assert.equal(new URL(tokenCall.url).searchParams.get("service"), "registry.docker.io");
+    assert.equal(new URL(tokenCall.url).searchParams.get("scope"), "repository:library/nginx:pull");
     assert.ok(!tokenCall.headers.authorization);
-    const manifestCalls = fx.calls.filter((c) => c.path === "/api/oci/manifest");
+    const manifestCalls = fx.calls.filter((c) => c.kind === "manifest");
     assert.equal(manifestCalls.length, 2);
-    assert.ok(manifestCalls[0].url.includes("ref=1.27"));
-    assert.ok(manifestCalls[1].url.includes("ref=" + encodeURIComponent(fx.manifestDigest)));
+    assert.equal(manifestCalls[0].origin, "https://registry-1.docker.io");
+    assert.ok(manifestCalls[0].path.startsWith("/v2/library/nginx/manifests/"));
+    assert.ok(decodeURIComponent(manifestCalls[0].path).endsWith("/manifests/1.27"));
+    assert.ok(decodeURIComponent(manifestCalls[1].path).endsWith("/manifests/" + fx.manifestDigest));
     for (const c of manifestCalls)
         assert.equal(c.headers.authorization, "Bearer tok-abc");
-    const blobCalls = fx.calls.filter((c) => c.path === "/api/oci/blob");
+    const blobCalls = fx.calls.filter((c) => c.kind === "blob");
     assert.equal(blobCalls.length, 2);
     for (const c of blobCalls)
         assert.equal(c.headers.authorization, "Bearer tok-abc");
-    assert.ok(blobCalls.some((c) => c.url.includes(encodeURIComponent(fx.configDigest))));
-    assert.ok(blobCalls.some((c) => c.url.includes(encodeURIComponent(fx.layerDigest))));
+    assert.ok(blobCalls.some((c) => c.path.includes(encodeURIComponent(fx.configDigest))));
+    assert.ok(blobCalls.some((c) => c.path.includes(encodeURIComponent(fx.layerDigest))));
+    for (const c of blobCalls) assert.equal(c.origin, "https://registry-1.docker.io");
     assert.ok(storage.blobs.has(fx.configDigest));
     assert.ok(storage.blobs.has(fx.layerDigest));
     assert.ok(storage.images.has("library/nginx:1.27"));
@@ -3460,14 +3468,14 @@ await test("OCI pull resolves an arm64 index, verifies digests and caches blobs 
     assert.equal(forced.cached, false);
     assert.ok(fx.calls.length > callsBefore);
 
-    const tokensBefore = fx.calls.filter((c) => c.path === "/api/oci/token").length;
+    const tokensBefore = fx.calls.filter((c) => c.kind === "token").length;
     const direct = await pullImage("library/nginx:1.27", { fetchImpl: fx.fetchImpl, token: "direct-token", onProgress: () => { } });
     assert.equal(direct.cached, false);
-    assert.equal(fx.calls.filter((c) => c.path === "/api/oci/token").length, tokensBefore, "explicit token skips the token endpoint");
+    assert.equal(fx.calls.filter((c) => c.kind === "token").length, tokensBefore, "explicit token skips the token endpoint");
     const directCall = fx.calls[fx.calls.length - 1];
     assert.equal(directCall.headers.authorization, "Bearer direct-token");
 });
-await test("OCI pulls from GHCR and Quay use the registry query parameter and accept access_token", async () => {
+await test("OCI pulls from GHCR and Quay use direct registry hosts and accept access_token", async () => {
     const ghFx = await buildOciFixture();
     const ghRec = await pullImage("ghcr.io/owner/app:1.2", { fetchImpl: ghFx.fetchImpl });
     assert.equal(ghRec.ref, "ghcr.io/owner/app:1.2");
@@ -3476,24 +3484,36 @@ await test("OCI pulls from GHCR and Quay use the registry query parameter and ac
     assert.equal(ghRec.tag, "1.2");
     assert.equal(ghRec.cached, false);
     for (const c of ghFx.calls) {
-        assert.equal(c.path.startsWith("/api/oci/"), true);
-        assert.equal(new URL("http://x" + c.search).searchParams.get("registry"), "ghcr.io", "registry query for " + c.path);
-        assert.equal(new URL("http://x" + c.search).searchParams.get("repo"), "owner/app");
+        assert.equal(c.origin, "https://ghcr.io");
+        const params = new URL("http://x" + c.search).searchParams;
+        if (c.kind === "token") {
+            assert.equal(params.get("service"), "ghcr.io");
+            assert.equal(params.get("scope"), "repository:owner/app:pull");
+        }
+        else assert.ok(c.path.startsWith("/v2/owner/app/"), "direct GHCR path for " + c.kind + ": " + c.path);
     }
-    assert.equal(ghFx.calls.filter((c) => c.path === "/api/oci/token").length, 1);
-    assert.equal(ghFx.calls.filter((c) => c.path === "/api/oci/manifest").length, 2);
-    assert.equal(ghFx.calls.filter((c) => c.path === "/api/oci/blob").length, 2);
+    assert.equal(ghFx.calls.filter((c) => c.kind === "token").length, 1);
+    assert.equal(ghFx.calls.filter((c) => c.kind === "manifest").length, 2);
+    assert.equal(ghFx.calls.filter((c) => c.kind === "blob").length, 2);
     const qyFx = await buildOciFixture({ accessToken: true });
     const qyRec = await pullImage("quay.io/redhat/ubi9-minimal:latest", { fetchImpl: qyFx.fetchImpl });
     assert.equal(qyRec.ref, "quay.io/redhat/ubi9-minimal:latest");
     assert.equal(qyRec.registry, "quay.io");
     assert.equal(qyRec.repository, "redhat/ubi9-minimal");
     for (const c of qyFx.calls) {
-        assert.equal(new URL("http://x" + c.search).searchParams.get("registry"), "quay.io");
+        assert.equal(c.origin, "https://quay.io");
+        if (c.kind === "token") {
+            assert.equal(c.path, "/v2/auth");
+            assert.equal(new URL(c.url).searchParams.get("scope"), "repository:redhat/ubi9-minimal:pull");
+        }
+        else assert.ok(c.path.startsWith("/v2/redhat/ubi9-minimal/"));
     }
     const hubFx = await buildOciFixture();
     await pullImage("nginx:latest", { fetchImpl: hubFx.fetchImpl });
-    for (const c of hubFx.calls) assert.equal(new URL("http://x" + c.search).searchParams.get("registry"), null, "Docker Hub omits registry query");
+    for (const c of hubFx.calls) {
+        assert.equal(new URL("http://x" + c.search).searchParams.get("registry"), null, "Docker Hub direct calls omit registry query");
+        assert.ok(c.origin === "https://auth.docker.io" || c.origin === "https://registry-1.docker.io", "Docker Hub direct host: " + c.origin);
+    }
 });
 await test("OCI pull rejects bad tokens, registries, manifests, platforms, zstd, digests and missing cache layers", async () => {
     const errorCase = async (opts, input, code, optsExtra = {}) => {
@@ -3511,7 +3531,7 @@ await test("OCI pull rejects bad tokens, registries, manifests, platforms, zstd,
     await errorCase({ tokenBadJson: true }, "nginx:latest", "registry_error");
     await errorCase({ manifestReject: true }, "nginx:latest", "network_error");
     const notFound = await errorCase({ manifestStatus: 404 }, "missing/image:1", "image_not_found");
-    assert.ok(notFound.calls.some((c) => c.path === "/api/oci/token"));
+    assert.ok(notFound.calls.some((c) => c.kind === "token"));
     await errorCase({ manifestStatus: 401, manifestMessage: "unauthorized" }, "nginx:latest", "registry_denied");
     await errorCase({ manifestStatus: 403 }, "nginx:latest", "registry_denied");
     await errorCase({ manifestStatus: 500 }, "nginx:latest", "registry_error");
@@ -3789,7 +3809,7 @@ await test("OCI rootfs preparation, volume mounts, command resolution and summar
     assert.deepEqual(summary.entrypoint, ["/init"]);
     assert.deepEqual(summary.cmd, ["/bin/app", "serve"]);
     assert.equal(summary.workingDir, "/srv");
-    assert.equal(DEFAULT_OCI_API, "/api/oci");
+    assert.equal(DEFAULT_OCI_API, "");
     assert.deepEqual(OCI_TARGET_PLATFORM, { os: "linux", architecture: "arm64", variant: "v8" });
 });
 
@@ -3842,7 +3862,7 @@ function resetFeatureState() {
     S.helmCharts = [];
     S.kustomizations = [];
     S.helmReleases = [];
-    S.network = { egressRelay: "/api/egress" };
+    S.network = { egressRelay: "" };
     clearFluxCache();
     resetMarketplaceForTests();
 }
@@ -4093,61 +4113,72 @@ await test("Cilium egress policies and fetch relay enforce FQDN, CIDR, host and 
     assert.equal(called, 0);
 
     let seen;
-    const relayFetch = async (url, init) => {
+    const captureFetch = async (url, init) => {
         seen = { url: String(url), init };
         return new Response("ok", { status: 200, headers: { "content-type": "text/plain" } });
     };
     res = await fetchEgress("https://api.example.com/v1?q=1", {
-        fetchImpl: relayFetch, method: "POST", body: "hi", destIP: "203.0.113.5",
+        fetchImpl: captureFetch, method: "POST", body: "hi", destIP: "203.0.113.5",
         headers: { Authorization: "Bearer secret", Cookie: "a=b", "X-Test": "1" },
     });
     assert.equal(res.ok, true);
-    assert.equal(res.routedVia, "relay");
+    assert.equal(res.routedVia, "direct");
     assert.equal(res.egressIP, "198.51.100.10");
     assert.equal(res.egressPolicy, "corp-egress");
-    assert.ok(seen.url.startsWith("/api/egress?url="));
-    assert.equal(decodeURIComponent(seen.url.split("url=")[1]), "https://api.example.com/v1?q=1");
+    assert.equal(DEFAULT_EGRESS_RELAY, "");
+    assert.equal(seen.url, "https://api.example.com/v1?q=1");
     assert.equal(seen.init.headers.Authorization, undefined);
     assert.equal(seen.init.headers.Cookie, undefined);
     assert.equal(seen.init.headers["X-Test"], "1");
     assert.equal(seen.init.headers["x-lenslite-egress-ip"], "198.51.100.10");
     assert.equal(seen.init.headers["x-lenslite-egress-host"], "api.example.com");
     assert.equal(seen.init.body, "hi");
+    assert.equal(egressSummary().relay, "");
     assert.ok(egressSummary().fqdnPolicies.includes("fqdn-egress"));
     assert.equal(egressSummary().egressPolicies[0].egressIP, "198.51.100.10");
+
+    // Legacy Worker relay value is ignored; an explicit CORS relay URL is used only when configured.
+    S.network = { egressRelay: "/api/egress" };
+    assert.equal(egressSummary().relay, "");
+    seen = null;
+    res = await fetchEgress("https://api.example.com/v1?q=1", { fetchImpl: captureFetch, destIP: "203.0.113.5" });
+    assert.equal(res.routedVia, "direct");
+    assert.equal(seen.url, "https://api.example.com/v1?q=1");
+
+    S.network = { egressRelay: "https://relay.example.com/fetch" };
+    assert.equal(egressSummary().relay, "https://relay.example.com/fetch");
+    res = await fetchEgress("https://api.example.com/v1?q=1", { fetchImpl: captureFetch, headers: { Authorization: "Bearer secret" } });
+    assert.equal(res.routedVia, "relay");
+    assert.ok(seen.url.startsWith("https://relay.example.com/fetch?url="));
+    assert.equal(new URL(seen.url).searchParams.get("url"), "https://api.example.com/v1?q=1");
+    assert.equal(seen.init.headers.Authorization, undefined);
+    S.network = { egressRelay: "" };
 });
 
-await test("worker egress relay blocks private targets, redirects and strips secrets", async () => {
-    const worker = (await import("../../worker.js")).default;
-    const originalFetch = globalThis.fetch;
-    const calls = [];
-    globalThis.fetch = async (url, init) => {
-        calls.push({ url: String(url), init });
-        if (String(url).includes("/redirect"))
-            return new Response(null, { status: 302, headers: { location: "http://127.0.0.1/secret" } });
-        return new Response("ok", { status: 200, headers: { "content-type": "text/plain", "x-secret": "nope" } });
-    };
-    try {
-        let res = await worker.fetch(new Request("https://lenslite.test/api/egress?url=" + encodeURIComponent("http://127.0.0.1/")), {});
-        assert.equal(res.status, 403);
-        assert.equal(calls.length, 0);
-        res = await worker.fetch(new Request("https://lenslite.test/api/egress?url=" + encodeURIComponent("http://169.254.169.254/latest")), {});
-        assert.equal(res.status, 403);
-        res = await worker.fetch(new Request("https://lenslite.test/api/egress?url=" + encodeURIComponent("https://example.com/data")), {});
-        assert.equal(res.status, 200);
-        assert.equal(res.headers.get("x-lenslite-egress"), "relay");
-        assert.equal(res.headers.get("x-secret"), null);
-        assert.equal(await res.text(), "ok");
-        assert.equal(calls.length, 1);
-        assert.equal(calls[0].url, "https://example.com/data");
-        res = await worker.fetch(new Request("https://lenslite.test/api/egress?url=" + encodeURIComponent("https://example.com/redirect")), {});
-        assert.equal(res.status, 502);
-        const body = await res.json();
-        assert.equal(body.error, "bad_redirect");
-    }
-    finally {
-        globalThis.fetch = originalFetch;
-    }
+await test("browser direct egress failures surface CORS guidance with no Worker dependency", async () => {
+    resetFeatureState();
+    S.network = { egressRelay: "" };
+    let seenUrl = "";
+    const failingFetch = async (url) => { seenUrl = String(url); throw new TypeError("Failed to fetch"); };
+    let res = await fetchEgress("https://example.com/data", { fetchImpl: failingFetch });
+    assert.equal(res.ok, false);
+    assert.equal(res.status, 0);
+    assert.equal(res.error, "network_error");
+    assert.equal(seenUrl, "https://example.com/data");
+    assert.match(res.message, /direct browser fetch failed/);
+    assert.match(res.message, /CORS/);
+    assert.match(res.message, /relay/);
+    // Legacy "/api/egress" is never targeted; explicit relay failures are reported separately.
+    S.network = { egressRelay: "/api/egress" };
+    await fetchEgress("https://example.com/data", { fetchImpl: failingFetch });
+    assert.equal(seenUrl, "https://example.com/data");
+    S.network = { egressRelay: "https://relay.example.com/fetch" };
+    res = await fetchEgress("https://example.com/data", { fetchImpl: failingFetch });
+    assert.ok(seenUrl.startsWith("https://relay.example.com/fetch?url="));
+    assert.match(res.message, /relay fetch failed/);
+    S.network = { egressRelay: "" };
+    assert.ok(!existsSync(join(root, "worker.js")));
+    assert.ok(!existsSync(join(root, "wrangler.jsonc")));
 });
 
 await test("FCM ingress verifies RS256 OIDC JWTs and dispatches through Gateway routes", async () => {
@@ -4339,10 +4370,9 @@ await test("kube API discovery and CRUD expose Gateway, Cilium, Rook and FCM res
 function fluxRelayFetch(routes) {
     const calls = [];
     const fetchImpl = async (url, init = {}) => {
-        const parsed = new URL(String(url), "https://lenslite.test");
-        let target = String(url);
-        if (parsed.pathname === "/api/egress") target = parsed.searchParams.get("url") || "";
-        calls.push({ url: String(url), target, headers: init.headers || {} });
+        const target = String(url);
+        const parsed = new URL(target, "https://lenslite.test");
+        calls.push({ url: target, target, headers: init.headers || {} });
         let handler = routes[target];
         if (handler === undefined) {
             // allow route keys without trailing slash / with query differences
@@ -4377,14 +4407,18 @@ async function fluxOciArtifactFetch(files, opts = {}) {
     const calls = [];
     const fetchImpl = async (url, init = {}) => {
         const u = new URL(String(url), "https://lenslite.test");
-        calls.push({ url: String(url), path: u.pathname, search: u.search, headers: init.headers || {} });
-        if (u.pathname === "/api/oci/token") return new Response(JSON.stringify({ token: "flux-token" }), { status: 200, headers: { "content-type": "application/json" } });
-        if (u.pathname === "/api/oci/manifest") {
+        const kind = (u.pathname === "/token" || u.pathname === "/v2/auth") ? "token"
+            : /\/manifests\//.test(u.pathname) ? "manifest"
+            : /\/blobs\//.test(u.pathname) ? "blob" : "other";
+        calls.push({ url: String(url), origin: u.origin, path: u.pathname, search: u.search, kind, headers: init.headers || {} });
+        if (kind === "token") return new Response(JSON.stringify({ token: "flux-token" }), { status: 200, headers: { "content-type": "application/json" } });
+        if (kind === "manifest") {
             if (opts.manifestStatus && opts.failManifest) return new Response(JSON.stringify({ message: "manifest failed" }), { status: opts.manifestStatus });
             return new Response(manifestBytes, { status: 200, headers: { "content-type": "application/json", "docker-content-digest": manifestDigest } });
         }
-        if (u.pathname === "/api/oci/blob") {
-            if (opts.tamperBlob && u.searchParams.get("digest") === blobDigest) return new Response(encoder.encode("tampered"), { status: 200 });
+        if (kind === "blob") {
+            const digest = decodeURIComponent(u.pathname.split("/blobs/")[1] || "");
+            if (opts.tamperBlob && digest === blobDigest) return new Response(encoder.encode("tampered"), { status: 200 });
             return new Response(blob, { status: 200 });
         }
         return new Response("not found", { status: 404 });
@@ -4493,7 +4527,8 @@ await test("Flux GitRepository + Kustomization build overlays, apply, track inve
     const T0 = 1700000000000;
     let changed = await reconcileFlux({ fetchImpl, nowMs: T0, force: true });
     assert.equal(changed, true);
-    assert.equal(S.gitRepositories[0].status.conditions.find((c) => c.type === "Ready").status, "True");
+    const gitReady = S.gitRepositories[0].status.conditions.find((c) => c.type === "Ready");
+    assert.equal(gitReady.status, "True", gitReady.message);
     assert.match(S.gitRepositories[0].status.artifact.revision, /^main@sha256:[a-f0-9]{16}$/);
     assert.equal(kust.status.conditions.find((c) => c.type === "Ready").status, "True");
     assert.equal(kust.status.lastAppliedRevision, S.gitRepositories[0].status.artifact.revision);
@@ -4646,9 +4681,13 @@ await test("Flux OCIRepository verifies manifest/layer digests and drives Kustom
     assert.equal(repo.status.artifact.layerDigest, undefined);
     assert.match(repo.status.artifact.revision, /^1\.0@sha256:/);
     assert.ok(S.deployments.some((d) => d.name === "oci-web" && d.ns === "default"), "OCIRepository kustomization applied");
-    const tokenCall = fx.calls.find((c) => c.path === "/api/oci/token");
-    assert.ok(tokenCall && /registry=ghcr\.io/.test(tokenCall.search) && /repo=example%2Fapp/.test(tokenCall.search));
-    const manifestCall = fx.calls.find((c) => c.path === "/api/oci/manifest");
+    const tokenCall = fx.calls.find((c) => c.kind === "token");
+    assert.ok(tokenCall && tokenCall.origin === "https://ghcr.io");
+    assert.equal(new URL(tokenCall.url).searchParams.get("service"), "ghcr.io");
+    assert.equal(new URL(tokenCall.url).searchParams.get("scope"), "repository:example/app:pull");
+    const manifestCall = fx.calls.find((c) => c.kind === "manifest");
+    assert.equal(manifestCall.origin, "https://ghcr.io");
+    assert.ok(manifestCall.path.startsWith("/v2/example/app/manifests/"));
     assert.equal(manifestCall.headers.authorization, "Bearer flux-token");
 
     // Tampered layer blob must fail digest verification.
@@ -4959,6 +4998,62 @@ await test("Flux resources are exposed through kube API discovery, CRUD, tables 
         spec: { url: "https://charts.example.com", interval: "5m" },
     });
     assert.equal(second.action, "unchanged");
+});
+
+await test("Git view keeps a PAT in browser localStorage and calls GitHub REST directly", async () => {
+    const map = new Map();
+    const storage = { getItem: (k) => (map.has(String(k)) ? map.get(String(k)) : null), setItem: (k, v) => map.set(String(k), String(v)), removeItem: (k) => map.delete(String(k)), clear: () => map.clear() };
+    const origStorage = globalThis.localStorage;
+    const origFetch = globalThis.fetch;
+    Object.defineProperty(globalThis, "localStorage", { value: storage, configurable: true, writable: true });
+    const calls = [];
+    const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+    const headSha = "a".repeat(40);
+    const treeSha = "b".repeat(40);
+    globalThis.fetch = async (url, init = {}) => {
+        const u = String(url);
+        const method = init.method || "GET";
+        calls.push({ url: u, method, headers: init.headers || {}, body: init.body });
+        if (!u.startsWith(GIT_API + "/")) throw new TypeError("unexpected non-GitHub URL: " + u);
+        if (u === GIT_API + "/user") return json({ login: "octocat", name: "Octo Cat", avatar_url: "https://avatars.example/octo.png" });
+        if (u === GIT_API + "/repos/octocat/demo/git/ref/heads/main") return json({ object: { sha: headSha } });
+        if (u === GIT_API + "/repos/octocat/demo/git/commits/" + headSha) return json({ tree: { sha: treeSha } });
+        if (u === GIT_API + "/repos/octocat/demo/git/trees/" + treeSha + "?recursive=1") return json({ truncated: false, tree: [{ path: "README.md", mode: "100644", type: "blob", size: 5, sha: "c".repeat(40) }] });
+        if (u === GIT_API + "/repos/octocat/demo/contents/README.md?ref=" + headSha) return new Response("hello", { status: 200 });
+        if (u === GIT_API + "/repos/octocat/demo/git/blobs" && method === "POST") return json({ sha: "d".repeat(40) }, 201);
+        if (u === GIT_API + "/repos/octocat/demo/git/trees" && method === "POST") return json({ sha: "e".repeat(40) }, 201);
+        if (u === GIT_API + "/repos/octocat/demo/git/commits" && method === "POST") return json({ sha: "f".repeat(40) }, 201);
+        if (u === GIT_API + "/repos/octocat/demo/git/refs/heads/main" && method === "PATCH") return json({ ref: "refs/heads/main" });
+        return json({ message: "not found" }, 404);
+    };
+    try {
+        const info = await saveGitConfig({ token: "ghp_test_token", repo: "octocat/demo", branch: "main" });
+        assert.equal(info.connected, true);
+        assert.equal(info.login, "octocat");
+        assert.equal(gitConfig().repo, "octocat/demo");
+        const saved = JSON.parse(map.get(GIT_STORAGE_KEY));
+        assert.equal(saved.token, "ghp_test_token");
+        assert.equal(calls[0].url, GIT_API + "/user");
+        assert.equal(calls[0].headers.authorization, "Bearer ghp_test_token");
+        assert.ok(calls.every((c) => c.url.startsWith(GIT_API + "/")), "no /api/git proxy endpoints");
+        const tree = await gitTree();
+        assert.equal(tree.entries[0].path, "README.md");
+        const file = await gitReadFileBytes("README.md");
+        assert.equal(new TextDecoder().decode(file.bytes), "hello");
+        const contentCall = calls.find((c) => c.url.includes("/contents/README.md"));
+        assert.match(contentCall.headers.accept, /raw/);
+        const committed = await gitCommit({ message: "Test commit", changes: [{ path: "a.txt", content: "hi" }] });
+        assert.equal(committed.sha, "f".repeat(40));
+        const treePost = calls.find((c) => c.url.endsWith("/git/trees") && c.method === "POST");
+        assert.equal(JSON.parse(treePost.body).base_tree, treeSha);
+        const afterLogout = await gitLogout();
+        assert.equal(afterLogout.connected, false);
+        assert.equal(map.has(GIT_STORAGE_KEY), false);
+    }
+    finally {
+        globalThis.fetch = origFetch;
+        Object.defineProperty(globalThis, "localStorage", { value: origStorage, configurable: true, writable: true });
+    }
 });
 
 import { runMarketplaceTests } from "./marketplace-tests.js";

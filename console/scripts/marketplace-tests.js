@@ -116,7 +116,7 @@ function resetFeatureState() {
     S.helmCharts = [];
     S.kustomizations = [];
     S.helmReleases = [];
-    S.network = { egressRelay: "/api/egress" };
+    S.network = { egressRelay: "" };
     resetMarketplaceForTests();
 }
 

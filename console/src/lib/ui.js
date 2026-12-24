@@ -139,19 +139,49 @@ const PATH_ROUTES = Object.fromEntries(Object.entries(ROUTE_PATHS).map(([view, p
 PATH_ROUTES["/home"] = "vision";
 PATH_ROUTES["/cluster/network"] = "network";
 PATH_ROUTES["/cluster/storageclasses"] = "storageclasses";
+/** Base path the console is served under (e.g. "/lenslite/" on GitHub Pages). */
+export function appBasePath() {
+    let base = "/";
+    try {
+        base = (import.meta.env && import.meta.env.BASE_URL) || "/";
+    }
+    catch { /* non-Vite contexts default to root */ }
+    if (!String(base).startsWith("/"))
+        base = "/" + String(base);
+    return String(base).replace(/\/*$/, "/");
+}
+/** Strip the configured deployment base from a pathname before matching routes. */
+export function stripBasePath(pathname, base = appBasePath()) {
+    const raw = String(pathname || "/");
+    const prefix = String(base || "/").replace(/\/+$/, "");
+    if (!prefix || prefix === "/")
+        return raw || "/";
+    if (raw === prefix)
+        return "/";
+    if (raw.startsWith(prefix + "/"))
+        return raw.slice(prefix.length) || "/";
+    return raw || "/";
+}
+function withBasePath(routePath) {
+    const base = appBasePath();
+    const path = String(routePath || "/");
+    if (base === "/")
+        return path;
+    return path === "/" ? base : base.replace(/\/+$/, "") + path;
+}
 export function routeFor(view) {
     if (view === "home")
         view = "vision";
     if (view === "deployment")
-        return "/cluster/deployments/" + encodeURIComponent(S.detailId || "");
+        return withBasePath("/cluster/deployments/" + encodeURIComponent(S.detailId || ""));
     if (view === "node")
-        return "/cluster/nodes/" + encodeURIComponent(S.detailId || "");
+        return withBasePath("/cluster/nodes/" + encodeURIComponent(S.detailId || ""));
     if (view === "volume")
-        return "/cluster/volumes/" + encodeURIComponent(S.detailId || "");
-    return ROUTE_PATHS[view] || "/";
+        return withBasePath("/cluster/volumes/" + encodeURIComponent(S.detailId || ""));
+    return withBasePath(ROUTE_PATHS[view] || "/");
 }
 export function parseRoute(pathname) {
-    const parts = String(pathname || "/").split("/").filter(Boolean).map((p) => {
+    const parts = stripBasePath(pathname).split("/").filter(Boolean).map((p) => {
         try {
             return decodeURIComponent(p);
         }

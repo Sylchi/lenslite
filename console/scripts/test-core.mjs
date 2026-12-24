@@ -10,8 +10,8 @@ const entry = fileURLToPath(new URL("./core-tests.js", import.meta.url));
 const dir = await mkdtemp(join(tmpdir(), "lenslite-core-tests-"));
 const outfile = join(dir, "core-tests.mjs");
 
-/* esbuild treats `./worker.js?raw` as a regular JS import; Vite serves it as
- * a raw string. Resolve and inline those files the same way the browser build
+/* esbuild treats `?raw` imports as regular JS imports; Vite serves them as
+ * raw strings. Resolve and inline those files the same way the browser build
  * does so store/kubeapi/runtime can be exercised under Node. */
 const rawPlugin = {
   name: "lenslite-raw",

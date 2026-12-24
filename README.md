@@ -1,19 +1,17 @@
 # Vision
 
-Vision is a browser-native Kubernetes-style console for Node-style and WASI workloads. It runs entirely in the browser using Web Workers and WebAssembly — no WebContainer or server-side node runtime — with a lightweight custom Studio editor and pure-JS compilers for C, C++, Rust, JavaScript/Metalscript, Java, Kotlin, Zig, WAT and AssemblyScript. Cluster state and signed WASI image bytes live in browser IndexedDB, with optional self-hosted replication through the Tor mesh BLAKE3 CAS; the Cloudflare Worker serves the console entry and hashed fixed assets on the same origin, acts as a stateless Web Push doorbell, and bridges GitHub OAuth for optional Git mirroring/export without seeing access tokens.
+Vision is a browser-native Kubernetes-style console for Node-style and WASI workloads. It runs entirely in the browser using Web Workers and WebAssembly — no WebContainer or server-side node runtime — with a lightweight custom Studio editor and pure-JS compilers for C, C++, Rust, JavaScript/Metalscript, Java, Kotlin, Zig, WAT and AssemblyScript. Cluster state and signed WASI image bytes live in browser IndexedDB, with optional self-hosted replication through the Tor mesh BLAKE3 CAS. Static hosting is sufficient: GitHub Pages serves the console from `/lenslite/`, and cluster/API, Git, registry, egress and Web Push features run directly from the browser with no Worker, proxy or host process required.
 
 ## Layout
 
 | Path | Purpose |
 | --- | --- |
-| `worker.js` | Cloudflare Worker: console entry, `/assets/*`, bundled `/images/*`, `/api/push/*` doorbell, `/api/git/*` OAuth + Git Data API proxy, `/api/oci/*` registry proxy, `/api/egress` fetch relay |
-| `console/scripts/serve.mjs` | Local dev/static server with the same `/api/oci/*` proxy and `/api/egress` relay for previewing the browser cluster |
-| `wrangler.jsonc` | Worker config (`GIT_REPO`, `GIT_BRANCH` vars, assets binding) |
+| `console/scripts/serve.mjs` | Local static preview server for the built browser console (no API proxy or relay) |
 | `console/` | SolidJS + Kobalte/shadcn-solid + Tailwind v4 source for the console entry and lazy route chunks |
 | `fingerprint-daemon/` | Rust `wasm32-wasip1` Goodix fingerprint daemon source |
 | `mesh-gateway/` | Bootstrap WebSocket + Tor onion gateway for the peer-to-peer service mesh, peer chat relay, CAS and MESH wallet |
 | `images/` | Built-in bootstrap WASI images (embedded at build time); user images live in IndexedDB + mesh CAS |
-| `public/` | Generated Worker static assets (`index.html`, `assets/` built; `sw.js` is source) |
+| `public/` | Generated static-host assets (`index.html`, `assets/` built; `sw.js` is source) |
 
 ## Build
 
@@ -24,20 +22,17 @@ npm run build:daemon
 # build the console entry, hashed /assets/* chunks, and public/images, then verify
 npm run build
 
-# local Worker dev server (uses .dev.vars)
-npm run dev
-
-# deploy to Cloudflare Workers
-npm run deploy
+# optional local static preview of the built console on http://127.0.0.1:8099/
+node console/scripts/serve.mjs
 ```
 
 The generated `index.html` is a small entry that hydrates cluster state from IndexedDB before importing the app shell. Route views, the terminal/xterm bundle and the AssemblyScript Studio compiler are loaded on demand from hashed `/assets/*` chunks. `npm run build` embeds the built-in fingerprint daemon into the console; user-published WASI images stay in browser IndexedDB and the self-hosted mesh CAS instead of being copied to disk or fetched from GitHub.
 
-Generated files (`index.html`, `_headers`, `assets/`, `sw.js`, `public/index.html`, `public/_headers`, `public/assets/`, `public/unkernel/`, `unkernel/`, `console/dist/`, `console/src/lib/fp-daemon.generated.js`, `console/src/lib/asc-bundle.generated.js`, `fingerprint-daemon/target/`, `.dev.vars`, `.wrangler/`) are gitignored.
+Generated files (`index.html`, `_headers`, `assets/`, `sw.js`, `public/index.html`, `public/_headers`, `public/assets/`, `public/unkernel/`, `unkernel/`, `console/dist/`, `console/src/lib/fp-daemon.generated.js`, `console/src/lib/asc-bundle.generated.js`, `fingerprint-daemon/target/`) are gitignored.
 
 ## GitHub Pages
 
-The public repository deploys a static build to GitHub Pages through `.github/workflows/pages.yml` at `https://sylchi.github.io/lenslite/`. The workflow builds with `VITE_BASE=/lenslite/`; `console/public/sw.js` attaches COOP/COEP headers to navigation responses so `SharedArrayBuffer` and the WASI runtime still work on Pages. GitHub Pages is static hosting only: browser-native cluster state, devices, chat, Vision data, Studio and direct Kubernetes API access work there, while the optional `/api/git/*`, `/api/oci/*`, `/api/egress` and `/api/push/*` bridges remain Cloudflare Worker endpoints.
+The public repository deploys a static build to GitHub Pages through `.github/workflows/pages.yml` at `https://sylchi.github.io/lenslite/`. The workflow builds with `VITE_BASE=/lenslite/`, and the app keeps client-side routes under that base; `console/public/sw.js` attaches COOP/COEP headers to navigation responses so `SharedArrayBuffer` and the WASI runtime work on Pages. Every feature is browser-native: cluster state and the Kubernetes-compatible API server, devices and chat, Vision data, Studio, direct GitHub REST access with a user token, direct Kubernetes API access, direct OCI registry fetches, direct egress fetches, and direct Web Push delivery where the push service allows CORS. External origins that do not send CORS headers for the Pages origin fail explicitly; users may optionally configure a CORS-capable relay URL for OCI or egress requests, but the console has no bundled backend.
 
 ## Vision workspace and browser data engine
 
@@ -45,7 +40,7 @@ The Vision home is a full-bleed interactive canvas rather than a page: a rotatab
 
 The prompt supports keyboard autocomplete (`↑`/`↓` to browse, `Tab` to complete, `Enter` to run, `Esc` to dismiss) with command hints and real place suggestions, a mode symbol/icon per view, shortcut toggles for traffic, fluid, the assistant wall and timeline playback, status indicators, and assistant/device avatars. The appearance picker (palette button or `Ctrl/Cmd + ,`) stores the accent color and overlay opacity locally (`vision.accent`, `vision.opacity`). Backgrounds are calm particle waves by default; the optional interactive WebGL fluid layer (`fluid on`) remembers `vision.fluid` locally. The frosted Assistant Wall overlays real Vision responses plus live browser-data status cards with a focus hand-off carousel.
 
-The globe, graph, timeline scrubber and orbital timeline are powered entirely in the browser by `console/src/lib/vision-data.js` (wrapped by `mongo-vision.js`). No local server, database process or host process is involved and the Worker has no data proxy endpoint. Local layers (events, chats, repos, orbit) are projected from the live cluster, chat, GitRepository and device state in IndexedDB; places and network layers come from a compact built-in reference set of world places and public IPv4/DNS registry hubs shipped with the console. The data provider exposes the same `fetchVisionOverview`, `fetchVisionGlobe`, `fetchVisionTimeline`, `fetchVisionGraph` and `fetchVisionPlaces` calls, and nothing is mutated. Auth/secret contents are never exposed.
+The globe, graph, timeline scrubber and orbital timeline are powered entirely in the browser by `console/src/lib/vision-data.js` (wrapped by `mongo-vision.js`). No local server, database process, proxy or host process is involved. Local layers (events, chats, repos, orbit) are projected from the live cluster, chat, GitRepository and device state in IndexedDB; places and network layers come from a compact built-in reference set of world places and public IPv4/DNS registry hubs shipped with the console. The data provider exposes the same `fetchVisionOverview`, `fetchVisionGlobe`, `fetchVisionTimeline`, `fetchVisionGraph` and `fetchVisionPlaces` calls, and nothing is mutated. Auth/secret contents are never exposed.
 
 ## Android shell and auto-updater
 
@@ -61,7 +56,7 @@ The console checks the configured update manifest at launch (configurable in **S
 {
   "versionCode": 2,
   "versionName": "2.1.1",
-  "apkUrl": "https://lenslite.kensservices.workers.dev/updates/lenslite-2.1.1.apk",
+  "apkUrl": "https://sylchi.github.io/lenslite/updates/lenslite-2.1.1.apk",
   "sha256": "<64 lowercase hex chars>",
   "notes": "What changed"
 }
@@ -79,53 +74,23 @@ The console runs a real browser-native cluster (`S.clusterSource = "local"` by d
 - **cert-manager**: `Issuer`, `ClusterIssuer`, `Certificate` and `CertificateRequest` (`cert-manager.io/v1`) reconcile into generated TLS secrets.
 - **Rook-Ceph storage**: `CephCluster`, `CephBlockPool` and `CephFilesystem` (`ceph.rook.io/v1`) reconcile into CSI-provisioned `StorageClass` objects (`rook-ceph-block`, `rook-cephfs`) backed by IndexedDB volumes; PVCs honor the Rook `reclaimPolicy` including `Retain`.
 - **FCM ingress**: `FcmIngress` (`fcm.lenslite.io/v1`) binds a Firebase project to a Gateway, verifies RS256 OIDC JWTs with WebCrypto, parses FCM HTTP v1 messages and dispatches accepted messages through the Gateway routes (also reachable from the push doorbell handler).
-- **OCI images**: `oci.js` pulls real images from `docker.io`, `ghcr.io` and `quay.io` through the same-origin `/api/oci/token|manifest|blob` proxy (`registry` query parameter selects the allowlisted registry; unknown registries fail with `unsupported_registry`). Manifests and layers are digest-verified with SHA-256 before extraction.
-- **Fetch egress relay**: Cilium FQDN/CIDR/egress-gateway policy is evaluated in the browser, then allowed fetches are sent through `/api/egress?url=...`. The Worker and `serve.mjs` relay allowlist methods (`GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`), ports (`80`, `443`, `8080`, `8443`), reject localhost/private/link-local/metadata destinations, strip sensitive request headers (including `authorization`), enforce a 2 MiB body limit, validate every redirect target and drop credentials across origins. Set `EGRESS_ALLOWED_HOSTS` (comma-separated exact hosts or `*.suffix` / `.suffix` rules) to further restrict upstream hosts in the Worker or dev server.
+- **OCI images**: `oci.js` pulls images directly from the browser against `docker.io` (`auth.docker.io` + `registry-1.docker.io`), `ghcr.io` and `quay.io` token/manifest/blob endpoints; unknown registries fail with `unsupported_registry`. Major registries often omit CORS headers, so direct pulls fail with an explicit CORS/network error unless the user configures an optional CORS-capable registry relay (`apiBase`/`ociRelay`). Manifests and layers are digest-verified with SHA-256 before extraction.
+- **Fetch egress**: Cilium FQDN/CIDR/egress-gateway policy is evaluated in the browser, then allowed fetches go directly from the browser by default. External origins must allow CORS for the static console origin; if not, the user may explicitly configure a CORS-capable HTTP relay URL in network settings (no built-in relay or Worker). The client allowlists methods (`GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`) and ports (`80`, `443`, `8080`, `8443`), rejects localhost/private/link-local/metadata destinations, strips sensitive request headers (including `authorization` and `cookie`), and sends `x-lenslite-egress-ip`/`x-lenslite-egress-host` policy headers. Any configured relay is responsible for enforcing its own restrictions.
 - **Flux CD / GitOps**: `GitRepository`, `OCIRepository`, `HelmRepository`, `HelmChart` (`source.toolkit.fluxcd.io/v1`), `Kustomization` (`kustomize.toolkit.fluxcd.io/v1`) and `HelmRelease` (`helm.toolkit.fluxcd.io/v2`). `console/src/lib/flux.js` implements browser-native reconciliation:
-  - **Sources**: GitHub/GitLab archive URLs and generic `.tar.gz`/`.tgz` URLs are fetched through the egress relay, SHA-256 checksummed, gunzipped/tar-extracted and cached in memory (cold cache after a page reload triggers a refetch). `OCIRepository` pulls OCI artifacts through `/api/oci/*` and verifies manifest and layer digests. `HelmRepository` fetches `index.yaml`; `HelmChart` resolves semver ranges, verifies chart digests and caches chart files. Public repositories only: the relay strips credentials.
+  - **Sources**: GitHub/GitLab archive URLs and generic `.tar.gz`/`.tgz` URLs are fetched directly from the browser (or through an explicitly configured CORS-capable egress relay), SHA-256 checksummed, gunzipped/tar-extracted and cached in memory (cold cache after a page reload triggers a refetch). `OCIRepository` pulls OCI artifacts directly from registry endpoints (or through an explicitly configured OCI relay) and verifies manifest and layer digests. `HelmRepository` fetches `index.yaml`; `HelmChart` resolves semver ranges, verifies chart digests and caches chart files. Public repositories only: credentials are never sent to source registries.
   - **Kustomization**: supports `resources`/`bases` recursion, `namespace`, `namePrefix`/`nameSuffix`, `commonLabels`/`commonAnnotations`, `configMapGenerator`/`secretGenerator` (with deterministic hash suffixes), strategic-merge patches, JSON6902 patches (`patches`, `patchesStrategicMerge`, `patchesJson6902`), image rewrites, `postBuild.substitute`/`substituteFrom`, `targetNamespace`, `dependsOn` (with cycle detection), `suspend` and `prune` using the object inventory. Applied manifests go through the same `applyYaml` path as the UI/API.
   - **HelmRelease**: a documented browser-native subset of Go templates is rendered (`.Values.*`, `.Release.Name/Namespace`, `.Chart.Name/Version/AppVersion`, pipelines with `default`, `quote`, `printf`, string/number helpers). Unsupported template constructs (including `if`/`range` control actions, `include`/`tpl`, `toYaml`) fail explicitly with `RenderFailed`/`unsupported_template` instead of being ignored. Releases track an inventory, support upgrades and prune removed objects.
-  - **Static-host note**: the console UI and in-browser cluster state work from any static host (e.g. GitHub Pages). Features that contact external registries/repositories (OCI pulls, Git/Helm source fetches, Cilium egress) need a same-origin `/api/oci/*` and `/api/egress` endpoint supplied by the optional Worker or `serve.mjs`; without a relay those fetches fail explicitly (`FetchFailed`/network error) and never fall back to unverified data.
+  - **Static-host note**: the console UI, in-browser cluster state and all feature logic work from any static host (e.g. GitHub Pages). Features that contact external registries/repositories (OCI pulls, Git/Helm source fetches, Cilium egress, Web Push) fetch directly from the browser and require the target origin to allow CORS; without CORS or an explicitly configured relay those fetches fail explicitly (`FetchFailed`/network error) and never fall back to unverified data.
 
-## Worker secrets
+## Browser-local Git integration
 
-GitHub OAuth uses the Vision OAuth App. Register these callback URLs on the app:
+The Git view talks directly to `https://api.github.com` from the browser using the GitHub REST API. There is no OAuth redirect, callback, cookie or backend token proxy: the user supplies a GitHub personal access token, which is stored only in this browser's `localStorage` (`lenslite.git.v1`) together with the target repository and branch. The token is sent as an `Authorization: Bearer` header directly to GitHub, so GitHub's CORS support and the token's repository permissions apply; nothing is stored on a server.
 
-- `https://lenslite.kensservices.workers.dev/api/git/oauth/callback`
-- `http://127.0.0.1:8787/api/git/oauth/callback`
-
-Then configure the Worker:
-
-```bash
-wrangler secret put GITHUB_CLIENT_ID
-wrangler secret put GITHUB_CLIENT_SECRET
-```
-
-For local development put the same values in `.dev.vars` (gitignored), for example:
-
-```dotenv
-GITHUB_CLIENT_ID=...
-GITHUB_CLIENT_SECRET=...
-GIT_REPO=Sylchi/lenslite
-GIT_BRANCH=main
-```
-
-## Git OAuth + cookie design
-
-1. `GET /api/git/oauth/start?return_to=/git` creates a random `state` + PKCE verifier, seals them into a short-lived `ll_git_oauth` HttpOnly cookie (AES-GCM, key derived from the OAuth client secret) and redirects to GitHub.
-2. `GET /api/git/oauth/callback` verifies the state, exchanges the code + verifier for a token, reads the GitHub profile, seals the session into `ll_git_session` (HttpOnly, `Path=/api/git`, `SameSite=Lax`, `Secure` on HTTPS) and redirects back.
-3. `/api/git/*` reads the sealed cookie, refreshes the token when GitHub issued a refresh token, and proxies Git operations. The token is never exposed to JavaScript and the Worker keeps no server-side session store.
-
-Git endpoints:
-
-- `GET /api/git/session` — connection state for the UI
-- `GET /api/git/repo`, `/api/git/tree`, `/api/git/file`, `/api/git/commits`
-- `POST /api/git/commit` — multi-file commit through GitHub's Git Data API (blobs → tree → commit → ref)
-- `POST /api/git/repos` — create a repository for the authenticated user
-- `POST /api/git/logout` / `DELETE /api/git/session` — revoke and clear the cookie
-- `GET /api/git/gh/<path>` — read-only GitHub API escape hatch (`repos`, `users`, `orgs`, `user`, `rate_limit`)
-
-`POST`/`DELETE` calls require a same-origin request. Tokens are persisted only in the browser's sealed cookie.
+- **Connect**: enter a token, repository (`owner/name`, default `Sylchi/lenslite`) and branch (default `main`), then connect from the Git view. Connecting reads the GitHub profile and repository/branch state directly.
+- **Read**: current user/repository, tree, file text/bytes and recent commits are fetched from GitHub's REST endpoints.
+- **Commit**: multi-file commits use GitHub's Git Data API (blobs → tree → commit → update ref) and validate paths, modes, base64 contents and change limits before writing.
+- **Create repository**: creates a repository for the authenticated user.
+- **Disconnect**: clears the local configuration and token from `localStorage`.
 
 ## WASI images
 

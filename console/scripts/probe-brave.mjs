@@ -44,7 +44,7 @@ console.log("connected:", await browser.version());
 let page;
 for (let i = 0; i < 60 && !page; i++) {
   const pages = await browser.pages();
-  page = pages.find((p) => p.url().includes("workers.dev") || p.url().includes("8787") || p.url().includes("8099"));
+  page = pages.find((p) => p.url().includes("sylchi.github.io/lenslite") || p.url().includes("127.0.0.1:8099") || p.url().includes("localhost:8099"));
   if (!page) await sleep(200);
 }
 if (!page) {

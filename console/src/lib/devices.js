@@ -5,8 +5,9 @@
  *   - mutual challenge signatures: joiner signs inviter's challenge, then the
  *     inviter signs the joiner's nonce; both signatures are verified with the
  *     fixed device public keys
- *   - Web Push is only a doorbell (encrypted RFC 8291 signals via the stateless
- *     Worker forwarder); a compressed copy/paste code is the offline fallback
+ *   - Web Push is only a doorbell (encrypted RFC 8291 signals POSTed directly
+ *     to the browser's push service); a compressed copy/paste code is the
+ *     offline fallback
  */
 import { S, save, logEvent } from "./store";
 import { now, sleep, uid } from "./core";
@@ -1110,7 +1111,7 @@ async function acceptJoin(inviteId, join, opts = {}) {
         if (delivered.ok)
             sent = true;
         else
-            devLog("push", "Doorbell accept push failed: " + (delivered.error || "unknown") + " — falling back to copy/paste code");
+            devLog("push", "Accept push delivery failed: " + (delivered.error || "unknown") + " — falling back to copy/paste code");
     }
     const manualCode = acceptCode;
     if (rec) {
@@ -1123,7 +1124,7 @@ async function acceptJoin(inviteId, join, opts = {}) {
     }
     save();
     logEvent("Normal", "InviteSigned", "device/" + identity.id, "Signed join nonce for " + join.from.name + " — mutual device authentication complete");
-    devLog("join", "Signed joining device's nonce · accept " + (sent ? "sent through push doorbell" : "ready as copy/paste code") + (direct ? " · WebRTC accepted" : " · out-of-band / mesh-relay path"));
+    devLog("join", "Signed joining device's nonce · accept " + (sent ? "sent via Web Push" : "ready as copy/paste code") + (direct ? " · WebRTC accepted" : " · out-of-band / mesh-relay path"));
     // Wait briefly for the data channel so the UI can report online.
     let channelReady = false;
     if (direct && rt)
@@ -1292,7 +1293,7 @@ export async function joinWithInvite(codeOrLink, opts = {}) {
         if (delivered.ok)
             sent = true;
         else {
-            devLog("push", "Doorbell join push failed: " + (delivered.error || "unknown") + " — use the copy/paste join code instead");
+            devLog("push", "Join push delivery failed: " + (delivered.error || "unknown") + " — use the copy/paste join code instead");
             manualCode = signalData;
             rec.status = "manual";
             rec.fallbackCode = manualCode;

@@ -887,7 +887,7 @@ export function stateSnapshot() {
         helmCharts: JSON.parse(JSON.stringify(S.helmCharts || [])),
         kustomizations: JSON.parse(JSON.stringify(S.kustomizations || [])),
         helmReleases: JSON.parse(JSON.stringify(S.helmReleases || [])),
-        network: JSON.parse(JSON.stringify(S.network || { egressRelay: "/api/egress" })),
+        network: JSON.parse(JSON.stringify(S.network || { egressRelay: "" })),
         apiAudit: JSON.parse(JSON.stringify((S.apiAudit || []).slice(0, 200))),
         wasiImages: JSON.parse(JSON.stringify(S.wasiImages || [])),
         device: S.device ? { ...S.device } : null,

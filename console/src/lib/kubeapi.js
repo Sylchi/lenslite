@@ -148,7 +148,7 @@ export function ensureAccessDefaults() {
             data: {
                 cluster: "lenslite-local",
                 runtime: "browser runtime (Node + WASI Preview 1 signed wasm)",
-                doorbell: "/api/push/doorbell",
+                doorbell: "direct-web-push (browser)",
                 fingerprintDaemon: "kube-system/fingerprint-daemon",
                 deviceKey: "non-extractable ECDSA P-256 (WebCrypto)",
             },
