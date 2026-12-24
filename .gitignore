@@ -14,11 +14,21 @@ console/node_modules/
 /sw.js
 /public/index.html
 /public/_headers
+/assets/
+/unkernel/
+/public/assets/
+/public/images/
+/public/unkernel/
+/public/sw.js
 console/dist/
-console/src/lib/fp-daemon.generated.ts
+console/src/lib/fp-daemon.generated.js
+console/src/lib/asc-bundle.generated.js
 
 # rust build output (built wasm images live under images/)
 fingerprint-daemon/target/
+mesh-solana/target/
+# deployment keypairs (keep locally; never commit)
+mesh-solana/keypairs/
 
 # misc
 *.log

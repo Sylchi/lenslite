@@ -1,15 +1,15 @@
-/* LensLite edge worker.
+/* Vision edge worker.
  *
  * Three jobs, all stateless:
- *   1. Serve the single-file console with the cross-origin isolation headers
- *      SharedArrayBuffer and WebUSB/WASI need.
+ *   1. Serve the console entry, fixed assets and bundled WASI images with
+ *      the cross-origin isolation headers SharedArrayBuffer and WebUSB need.
  *   2. Doorbell: forward an already VAPID-signed, RFC 8291 encrypted Web Push
  *      request to a known push service. It never sees plaintext and never
  *      stores VAPID private keys, subscriptions or cluster state.
  *   3. Git OAuth bridge: complete GitHub's OAuth code flow with the OAuth app
  *      credentials and keep the access token inside an AES-GCM sealed HttpOnly
- *      cookie. The browser talks to GitHub through /api/git/* without ever
- *      seeing the token; the worker keeps no server-side session store.
+ *      cookie. The console talks to GitHub through /api/git/* without seeing
+ *      the token; the worker keeps no server-side session store.
  */
 const PUSH_HOST_SUFFIXES = [
   "fcm.googleapis.com",
@@ -564,6 +564,17 @@ function encodePath(path) {
   return path.split("/").map(encodeURIComponent).join("/");
 }
 
+function contentTypeForPath(path) {
+  const lower = String(path || "").toLowerCase();
+  if (lower.endsWith(".wasm")) return "application/wasm";
+  if (lower.endsWith(".json")) return "application/json; charset=utf-8";
+  if (lower.endsWith(".md")) return "text/markdown; charset=utf-8";
+  if (lower.endsWith(".yaml") || lower.endsWith(".yml")) return "application/yaml; charset=utf-8";
+  if (lower.endsWith(".txt") || lower.endsWith(".log")) return "text/plain; charset=utf-8";
+  if (/\.(ts|tsx|js|mjs|cjs|rs|toml|css|html|sh)$/.test(lower)) return "text/plain; charset=utf-8";
+  return "application/octet-stream";
+}
+
 async function resolveCommitSha(token, repo, ref) {
   const value = String(ref || "").trim();
   if (/^[0-9a-f]{40}$/i.test(value)) return value;
@@ -823,7 +834,7 @@ async function handleGitApi(request, env, url, config, auth) {
     return new Response(bytes, {
       status: 200,
       headers: {
-        "content-type": upstream.headers.get("content-type") || "application/octet-stream",
+        "content-type": contentTypeForPath(filePath),
         "cache-control": "no-store",
         "x-git-path": filePath,
         "x-git-ref": ref,
@@ -948,12 +959,348 @@ async function handleGitApi(request, env, url, config, auth) {
   return json({ ok: false, error: "not_found", message: "Unknown Git API endpoint" }, 404);
 }
 
+
+/* ============================================================
+   OCI registry proxy (stateless)
+   Docker Hub, GHCR and Quay send no browser CORS headers and blob
+   downloads redirect to pre-signed storage URLs. These endpoints only
+   talk to those registries' token services and registries, validate
+   repository/reference/digest syntax, forward the caller's Bearer token
+   and Range header, and follow redirects without forwarding Authorization
+   across origins. The `registry` query parameter selects the registry and
+   is restricted to an explicit allowlist (no arbitrary upstreams / SSRF).
+   ============================================================ */
+const OCI_REGISTRIES = {
+  "docker.io": { id: "docker.io", authUrl: "https://auth.docker.io/token", registryUrl: "https://registry-1.docker.io", service: "registry.docker.io" },
+  "ghcr.io": { id: "ghcr.io", authUrl: "https://ghcr.io/token", registryUrl: "https://ghcr.io", service: "ghcr.io" },
+  "quay.io": { id: "quay.io", authUrl: "https://quay.io/v2/auth", registryUrl: "https://quay.io", service: "quay.io" },
+};
+function ociRegistryFor(url) {
+  const id = String(url.searchParams.get("registry") || "docker.io").toLowerCase();
+  if (id === "index.docker.io" || id === "registry-1.docker.io") return OCI_REGISTRIES["docker.io"];
+  return OCI_REGISTRIES[id] || null;
+}
+const OCI_REPO_SEGMENT = "[a-z0-9]+(?:[._-][a-z0-9]+)*";
+const OCI_REPO_RE = new RegExp("^" + OCI_REPO_SEGMENT + "(?:/" + OCI_REPO_SEGMENT + "){0,7}$");
+const OCI_REF_RE = /^(?:[A-Za-z0-9_][A-Za-z0-9._-]{0,127}|sha256:[a-f0-9]{64})$/;
+const OCI_DIGEST_RE = /^sha256:[a-f0-9]{64}$/;
+const OCI_MANIFEST_ACCEPT = [
+  "application/vnd.oci.image.index.v1+json",
+  "application/vnd.oci.image.manifest.v1+json",
+  "application/vnd.docker.distribution.manifest.list.v2+json",
+  "application/vnd.docker.distribution.manifest.v2+json",
+].join(", ");
+
+function ociError(status, error, message) {
+  return json({ ok: false, error, message }, status);
+}
+
+function ociValidRepo(repo) {
+  return typeof repo === "string" && repo.length > 0 && repo.length <= 255 && OCI_REPO_RE.test(repo);
+}
+
+async function ociFetchFollowing(url, init, maxRedirects = 5) {
+  let current = url;
+  let requestInit = { ...init };
+  for (let i = 0; i <= maxRedirects; i++) {
+    const res = await fetch(current, { ...requestInit, redirect: "manual" });
+    if (res.status < 300 || res.status >= 400 || !res.headers.get("location")) return res;
+    const next = new URL(res.headers.get("location"), current);
+    if (next.protocol !== "https:" && next.protocol !== "http:")
+      throw new Error("registry redirect used an unsupported protocol");
+    const sameOrigin = next.origin === new URL(current).origin;
+    if (!sameOrigin) {
+      const headers = new Headers(requestInit.headers || {});
+      headers.delete("authorization");
+      headers.delete("Authorization");
+      requestInit = { ...requestInit, headers };
+      if (requestInit.redirect === "manual")
+        requestInit = { ...requestInit, redirect: "follow" };
+    }
+    current = next.href;
+    try { await res.body?.cancel(); } catch { /* ignore */ }
+  }
+  throw new Error("too many registry redirects");
+}
+
+async function serveOciProxy(request, url) {
+  const path = url.pathname;
+  if (request.method !== "GET" && request.method !== "HEAD")
+    return ociError(405, "method_not_allowed", "OCI proxy is read-only");
+  if (path === "/api/oci/health")
+    return json({ ok: true, registry: "docker.io", registries: Object.keys(OCI_REGISTRIES), platform: "linux/arm64" });
+
+  const reg = ociRegistryFor(url);
+  if (!reg)
+    return ociError(400, "invalid_registry", "registry must be one of: " + Object.keys(OCI_REGISTRIES).join(", "));
+  const repo = String(url.searchParams.get("repo") || "");
+  if (!ociValidRepo(repo))
+    return ociError(400, "invalid_repo", "repo must be a registry repository such as library/alpine");
+
+  if (path === "/api/oci/token") {
+    let upstream;
+    try {
+      upstream = await fetch(reg.authUrl + "?service=" + encodeURIComponent(reg.service) + "&scope=" + encodeURIComponent("repository:" + repo + ":pull"));
+    } catch {
+      return ociError(502, "registry_unreachable", reg.id + " token service is unreachable");
+    }
+    const body = await upstream.text();
+    const headers = new Headers({
+      "content-type": upstream.headers.get("content-type") || "application/json; charset=utf-8",
+      "cache-control": "no-store",
+    });
+    return new Response(request.method === "HEAD" ? null : body, { status: upstream.status, headers });
+  }
+
+  if (path === "/api/oci/manifest") {
+    const ref = String(url.searchParams.get("ref") || "");
+    if (!ociValidRef(ref))
+      return ociError(400, "invalid_reference", "manifest reference must be a tag or sha256 digest");
+    const headers = { accept: request.headers.get("accept") || OCI_MANIFEST_ACCEPT };
+    const auth = request.headers.get("authorization");
+    if (auth) headers.authorization = auth;
+    let upstream;
+    try {
+      upstream = await ociFetchFollowing(reg.registryUrl + "/v2/" + repo + "/manifests/" + encodeURIComponent(ref), {
+        method: request.method,
+        headers,
+      });
+    } catch (err) {
+      return ociError(502, "registry_unreachable", (err && err.message) || reg.id + " registry is unreachable");
+    }
+    const out = new Headers();
+    for (const name of ["content-type", "docker-content-digest", "etag", "content-length"]) {
+      const value = upstream.headers.get(name);
+      if (value) out.set(name, value);
+    }
+    out.set("cache-control", "no-store");
+    if (!upstream.ok) {
+      out.set("content-type", "application/json; charset=utf-8");
+      const text = await upstream.text();
+      return new Response(text, { status: upstream.status, headers: out });
+    }
+    return new Response(request.method === "HEAD" ? null : upstream.body, { status: upstream.status, headers: out });
+  }
+
+  if (path === "/api/oci/blob") {
+    const digest = String(url.searchParams.get("digest") || "");
+    if (!OCI_DIGEST_RE.test(digest))
+      return ociError(400, "invalid_digest", "blob digest must be sha256:<64 lowercase hex>");
+    const headers = {};
+    const auth = request.headers.get("authorization");
+    if (auth) headers.authorization = auth;
+    const range = request.headers.get("range");
+    if (range) headers.range = range;
+    let upstream;
+    try {
+      upstream = await ociFetchFollowing(reg.registryUrl + "/v2/" + repo + "/blobs/" + digest, {
+        method: request.method,
+        headers,
+      });
+    } catch (err) {
+      return ociError(502, "registry_unreachable", (err && err.message) || reg.id + " registry is unreachable");
+    }
+    const out = new Headers();
+    for (const name of ["content-type", "content-length", "content-range", "accept-ranges", "etag", "docker-content-digest"]) {
+      const value = upstream.headers.get(name);
+      if (value) out.set(name, value);
+    }
+    out.set("cache-control", "public, max-age=31536000, immutable");
+    return new Response(request.method === "HEAD" ? null : upstream.body, { status: upstream.status, headers: out });
+  }
+
+  return ociError(404, "not_found", "Unknown OCI proxy endpoint");
+}
+
+function ociValidRef(ref) {
+  if (typeof ref !== "string" || !OCI_REF_RE.test(ref)) return false;
+  if (ref.startsWith("sha256:") && !OCI_DIGEST_RE.test(ref)) return false;
+  return true;
+}
+
+/* ============================================================
+   Fetch egress relay (/api/egress?url=...)
+   The browser cluster's Cilium egress dataplane sends outbound fetches here.
+   The relay is stateless, method-allowlisted, rejects localhost / private /
+   link-local / metadata destinations and follows redirects while dropping
+   credentials across origins. Set EGRESS_ALLOWED_HOSTS (comma-separated
+   suffixes or exact hosts) to further restrict destinations.
+   ============================================================ */
+const EGRESS_METHODS = new Set(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]);
+const EGRESS_PORTS = new Set([80, 443, 8080, 8443]);
+const EGRESS_RESPONSE_HEADERS = ["content-type", "cache-control", "etag", "last-modified", "content-range", "accept-ranges"];
+const EGRESS_CORS = {
+  "access-control-allow-origin": "*",
+  "access-control-allow-methods": "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS",
+  "access-control-allow-headers": "content-type, accept, range, x-lenslite-egress-host, x-lenslite-egress-ip, x-requested-with",
+  "access-control-expose-headers": "content-type, content-length, content-range, etag, x-lenslite-egress",
+};
+
+function egressBlockedHost(host) {
+  const h = String(host || "").toLowerCase().replace(/\.$/, "");
+  if (!h) return true;
+  if (h === "localhost" || h.endsWith(".localhost") || h.endsWith(".local") || h.endsWith(".internal") || h.endsWith(".localdomain")) return true;
+  if (h === "metadata" || h === "metadata.google.internal") return true;
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h) || h.includes(":")) {
+    if (h.includes(":")) return true;
+    const [a, b] = h.split(".").map(Number);
+    if (![a, b].every((n) => Number.isInteger(n) && n >= 0 && n <= 255)) return true;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a === 198 && (b === 18 || b === 19)) return true;
+    if (a >= 224) return true;
+  }
+  return false;
+}
+function egressAllowedByEnv(host, env) {
+  const raw = env && env.EGRESS_ALLOWED_HOSTS ? String(env.EGRESS_ALLOWED_HOSTS).trim() : "";
+  if (!raw || raw === "*") return true;
+  const h = String(host || "").toLowerCase();
+  return raw.split(",").map((x) => x.trim().toLowerCase()).filter(Boolean).some((rule) => {
+    if (rule.startsWith("*.")) return h.endsWith(rule.slice(1));
+    if (rule.startsWith(".")) return h === rule.slice(1) || h.endsWith(rule);
+    return h === rule;
+  });
+}
+async function serveEgressRelay(request, url, env) {
+  if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: EGRESS_CORS });
+  if (!EGRESS_METHODS.has(request.method)) return json({ ok: false, error: "method_not_allowed" }, 405, EGRESS_CORS);
+  const targetRaw = url.searchParams.get("url") || request.headers.get("x-lenslite-egress-url") || "";
+  let target;
+  try { target = new URL(targetRaw); } catch { return json({ ok: false, error: "invalid_url", message: "url query parameter is required" }, 400, EGRESS_CORS); }
+  if (target.protocol !== "https:" && target.protocol !== "http:") return json({ ok: false, error: "unsupported_scheme", message: "only http(s) egress is allowed" }, 400, EGRESS_CORS);
+  if (target.username || target.password) return json({ ok: false, error: "credentials_in_url", message: "credentials in egress URLs are not allowed" }, 400, EGRESS_CORS);
+  const port = Number(target.port) || (target.protocol === "https:" ? 443 : 80);
+  if (!EGRESS_PORTS.has(port)) return json({ ok: false, error: "blocked_port", message: "egress port is not allowed" }, 403, EGRESS_CORS);
+  if (egressBlockedHost(target.hostname)) return json({ ok: false, error: "blocked_host", message: "egress to local/private/metadata hosts is blocked" }, 403, EGRESS_CORS);
+  if (!egressAllowedByEnv(target.hostname, env)) return json({ ok: false, error: "host_not_allowed", message: "host is not in EGRESS_ALLOWED_HOSTS" }, 403, EGRESS_CORS);
+  const headers = new Headers();
+  for (const name of ["accept", "content-type", "range", "if-none-match", "if-modified-since", "x-lenslite-egress-ip"]) {
+    const value = request.headers.get(name);
+    if (value) headers.set(name, value);
+  }
+  let body = null;
+  if (!["GET", "HEAD"].includes(request.method)) {
+    const buf = await request.arrayBuffer();
+    if (buf.byteLength > 2 * 1024 * 1024) return json({ ok: false, error: "body_too_large", message: "egress request body exceeds 2 MiB" }, 413, EGRESS_CORS);
+    body = buf;
+  }
+  let current = target;
+  let init = { method: request.method, headers, body, redirect: "manual" };
+  for (let i = 0; i <= 5; i++) {
+    let upstream;
+    try { upstream = await fetch(current.href, init); }
+    catch (err) { return json({ ok: false, error: "egress_fetch_failed", message: (err && err.message) || "upstream fetch failed" }, 502, EGRESS_CORS); }
+    if (upstream.status >= 300 && upstream.status < 400 && upstream.headers.get("location")) {
+      const next = new URL(upstream.headers.get("location"), current);
+      if (next.protocol !== "https:" && next.protocol !== "http:") return json({ ok: false, error: "bad_redirect", message: "redirect used an unsupported protocol" }, 502, EGRESS_CORS);
+      const nextPort = Number(next.port) || (next.protocol === "https:" ? 443 : 80);
+      if (!EGRESS_PORTS.has(nextPort) || egressBlockedHost(next.hostname) || !egressAllowedByEnv(next.hostname, env))
+        return json({ ok: false, error: "bad_redirect", message: "redirect target is not allowed" }, 502, EGRESS_CORS);
+      try { await upstream.body?.cancel(); } catch { /* ignore */ }
+      if (next.origin !== current.origin) {
+        headers.delete("authorization");
+      }
+      if (upstream.status === 301 || upstream.status === 302 || upstream.status === 303) {
+        if (init.method !== "GET" && init.method !== "HEAD") { init = { ...init, method: "GET", body: null }; delete init.headers; init.headers = headers; }
+      }
+      current = next;
+      continue;
+    }
+    const out = new Headers(EGRESS_CORS);
+    for (const name of EGRESS_RESPONSE_HEADERS) {
+      const v = upstream.headers.get(name);
+      if (v) out.set(name, v);
+    }
+    const len = upstream.headers.get("content-length");
+    if (len && !upstream.headers.get("content-encoding")) out.set("content-length", len);
+    out.set("x-lenslite-egress", "relay");
+    out.set("cache-control", "no-store");
+    return new Response(request.method === "HEAD" ? null : upstream.body, { status: upstream.status, headers: out });
+  }
+  return json({ ok: false, error: "too_many_redirects", message: "egress redirect limit exceeded" }, 502, EGRESS_CORS);
+}
+
+/* ============================================================
+   Bundled WASI images (same-origin /images/<name>/<version>/<name>.wasm)
+   ============================================================ */
+const IMAGE_PATH_RE = /^\/images\/[a-z0-9][a-z0-9._-]*\/[0-9A-Za-z][0-9A-Za-z._-]*\/[a-z0-9][a-z0-9._-]*\.wasm$/;
+
+function isWasmModule(bytes) {
+  return bytes.length >= 8 && bytes[0] === 0x00 && bytes[1] === 0x61 && bytes[2] === 0x73 && bytes[3] === 0x6d;
+}
+
+function imageHeaders(bytes, source) {
+  return new Headers({
+    "content-type": "application/wasm",
+    "content-length": String(bytes.length),
+    "cache-control": "public, max-age=31536000, immutable",
+    "cross-origin-resource-policy": "cross-origin",
+    "x-image-source": source,
+  });
+}
+
+async function serveWasiImage(request, env, url) {
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return json({ ok: false, error: "method_not_allowed", message: "WASI images are read-only" }, 405);
+  }
+  const path = url.pathname;
+  if (!IMAGE_PATH_RE.test(path)) return json({ ok: false, error: "not_found", message: "Unknown image path" }, 404);
+
+  const cache = typeof caches !== "undefined" && caches.default ? caches.default : null;
+  const cacheKey = new Request(url.origin + path, { method: "GET" });
+  if (cache) {
+    try {
+      const hit = await cache.match(cacheKey);
+      if (hit) return hit;
+    } catch { /* cache lookup is optional */ }
+  }
+
+  let bytes = null;
+  let source = "";
+
+  try {
+    const local = await env.ASSETS.fetch(new Request(url.origin + path, { method: "GET" }));
+    if (local.ok) {
+      const candidate = new Uint8Array(await local.arrayBuffer());
+      if (isWasmModule(candidate)) {
+        bytes = candidate;
+        source = "assets";
+      }
+    }
+  } catch { /* fall through to repository */ }
+
+  // Only bundled static assets are served here (the built-in fingerprint daemon).
+  // User-published WASI images live in browser IndexedDB and self-hosted mesh CAS;
+  // the Worker never lazily downloads image bytes from GitHub.
+  if (!bytes) return json({ ok: false, error: "not_found", message: "WASI image is not bundled on this deployment: " + path }, 404);
+  const response = new Response(request.method === "HEAD" ? null : bytes, { status: 200, headers: imageHeaders(bytes, source) });
+  if (cache) {
+    try { await cache.put(cacheKey, response.clone()); } catch { /* caching is optional */ }
+  }
+  return response;
+}
+
+const SPA_PREFIXES = ["/home", "/vision", "/chats", "/contacts", "/apps", "/devices", "/studio", "/wallet", "/cluster", "/settings"];
+function isSpaRoute(pathname) {
+  return SPA_PREFIXES.some((prefix) => pathname === prefix || pathname.startsWith(prefix + "/"));
+}
+
 /* ============================================================
    Worker entry
    ============================================================ */
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+    if (url.pathname === "/api/oci" || url.pathname.startsWith("/api/oci/")) {
+      return serveOciProxy(request, url);
+    }
+    if (url.pathname === "/api/egress") {
+      return serveEgressRelay(request, url, env);
+    }
     if (url.pathname === "/api/push/doorbell") {
       if (request.method !== "POST") return json({ ok: false, error: "POST only" }, 405);
       return doorbell(request);
@@ -973,8 +1320,21 @@ export default {
     if (url.pathname.startsWith("/api/")) {
       return json({ ok: false, error: "not_found", message: "Unknown API endpoint" }, 404);
     }
-    const wantsApp = url.pathname === "/" || url.pathname === "/index.html";
-    const upstream = await env.ASSETS.fetch(request);
+    if (url.pathname.startsWith("/images/")) {
+      return serveWasiImage(request, env, url);
+    }
+    const appEntry = url.pathname === "/" || url.pathname === "/index.html";
+    const spaRoute = (request.method === "GET" || request.method === "HEAD") && isSpaRoute(url.pathname);
+    const wantsApp = appEntry || spaRoute;
+    const upstream = await env.ASSETS.fetch(wantsApp && !appEntry
+      ? new Request(new URL("/index.html", url.origin), { method: request.method, headers: request.headers })
+      : request);
+    if (url.pathname.startsWith("/assets/")) {
+      const headers = new Headers(upstream.headers);
+      if (upstream.ok) headers.set("cache-control", "public, max-age=31536000, immutable");
+      headers.set("cross-origin-resource-policy", "cross-origin");
+      return new Response(upstream.body, { status: upstream.status, statusText: upstream.statusText, headers });
+    }
     if (!wantsApp) return upstream;
     const headers = new Headers(upstream.headers);
     headers.set("content-type", "text/html; charset=utf-8");

@@ -182,46 +182,98 @@ pub struct Template {
     pub user_id: String,
 }
 
-pub fn parse_template(bytes: &[u8]) -> Option<Template> {
-    if bytes.len() < 69 || bytes[0] != 0x43 {
-        return None;
+/// Parse one finger-id record (the bytes after the 2-byte length prefix):
+///   [0]=0x43, [1]=type, [2]=finger_index, [3]=pad, [4..36]=accountid,
+///   [36..68]=template_id, [68]=uid_len, [69..69+uid_len]=uid.
+/// Mirrors libfprint's `gx_proto_parse_fingerid`; the trailing reserve byte
+/// after the uid is ignored.
+pub fn parse_template_strict(bytes: &[u8]) -> Result<Template, String> {
+    if bytes.len() < 69 {
+        return Err(format!("record too short ({} bytes, need >= 69)", bytes.len()));
+    }
+    if bytes[0] != 0x43 {
+        return Err(format!("bad record marker 0x{:02x} (want 0x43)", bytes[0]));
     }
     let len = bytes[68] as usize;
     if 69 + len > bytes.len() {
-        return None;
+        return Err(format!(
+            "user_id length {} at byte 68 exceeds record ({} bytes)",
+            len,
+            bytes.len()
+        ));
     }
     let mut template_id = [0u8; 32];
     template_id.copy_from_slice(&bytes[36..68]);
-    let user_id: String = bytes[69..69 + len].iter().map(|&b| b as char).collect();
-    Some(Template { finger_index: bytes[2], template_id, user_id })
+    let user_id = String::from_utf8_lossy(&bytes[69..69 + len]).into_owned();
+    Ok(Template { finger_index: bytes[2], template_id, user_id })
 }
 
-pub fn parse_finger_list(payload: &[u8]) -> Result<(u8, Vec<Template>), String> {
+pub struct FingerList {
+    pub templates: Vec<Template>,
+    /// Entries the reader returned that could not be decoded. Never drop these
+    /// silently: an empty list from a reader with enrolled fingers looks
+    /// identical to a reader with no storage, which hides a protocol mismatch.
+    pub issues: Vec<String>,
+    /// Raw response payload, hex encoded (capped), for diagnostics.
+    pub raw: String,
+}
+
+pub fn parse_finger_list(payload: &[u8]) -> Result<FingerList, String> {
+    let raw = hex(&payload[..payload.len().min(512)]);
     if payload.len() < 2 {
-        return Err("short finger list".into());
+        return Err(format!("short finger list ({} bytes, raw {})", payload.len(), raw));
     }
     let result = payload[0];
     if result != RESULT_OK {
-        return Err(format!("finger list failed: 0x{:02x}", result));
+        return Err(format!("finger list failed: 0x{:02x} (raw {})", result, raw));
     }
     let count = payload[1] as usize;
     let mut off = 2usize;
-    let mut out = Vec::new();
-    for _ in 0..count {
+    let mut templates = Vec::new();
+    let mut issues = Vec::new();
+    for idx in 0..count {
         if off + 2 > payload.len() {
+            issues.push(format!(
+                "entry {}/{}: missing length prefix at offset {} (payload {} bytes)",
+                idx + 1,
+                count,
+                off,
+                payload.len()
+            ));
             break;
         }
         let len = u16::from_le_bytes([payload[off], payload[off + 1]]) as usize;
         off += 2;
         if off + len > payload.len() {
+            issues.push(format!(
+                "entry {}/{}: length {} at offset {} exceeds payload ({} bytes)",
+                idx + 1,
+                count,
+                len,
+                off,
+                payload.len()
+            ));
             break;
         }
-        if let Some(t) = parse_template(&payload[off..off + len]) {
-            out.push(t);
+        let rec = &payload[off..off + len];
+        match parse_template_strict(rec) {
+            Ok(t) => templates.push(t),
+            Err(e) => {
+                let head = hex(&rec[..rec.len().min(80)]);
+                issues.push(format!(
+                    "entry {}/{} ({} bytes) at offset {}: {} [head {}]",
+                    idx + 1,
+                    count,
+                    len,
+                    off,
+                    e,
+                    head
+                ));
+            }
         }
         off += len;
     }
-    Ok((result, out))
+    Ok(FingerList { templates, issues, raw })
 }
 
 pub struct Identify {
@@ -231,30 +283,45 @@ pub struct Identify {
     pub score: u32,
     pub study: u8,
     pub template: Option<Template>,
+    pub template_error: Option<String>,
 }
 
 pub fn parse_identify(payload: &[u8]) -> Identify {
     if payload.is_empty() {
-        return Identify { match_: false, result: 0xff, reject_detail: 0, score: 0, study: 0, template: None };
+        return Identify { match_: false, result: 0xff, reject_detail: 0, score: 0, study: 0, template: None, template_error: None };
     }
     let result = payload[0];
     if result != RESULT_OK || payload.len() < 10 {
-        return Identify { match_: false, result, reject_detail: 0, score: 0, study: 0, template: None };
+        return Identify { match_: false, result, reject_detail: 0, score: 0, study: 0, template: None, template_error: None };
     }
     let reject_detail = u16::from_le_bytes([payload[1], payload[2]]);
     let score = u32::from_le_bytes([payload[3], payload[4], payload[5], payload[6]]);
     let study = payload[7];
     let size = u16::from_le_bytes([payload[8], payload[9]]) as usize;
-    let template = if 10 + size <= payload.len() {
-        parse_template(&payload[10..10 + size])
+    let mut template = None;
+    let mut template_error = None;
+    if 10 + size > payload.len() {
+        template_error = Some(format!(
+            "finger-id length {} at bytes 8..10 exceeds payload ({} bytes)",
+            size,
+            payload.len()
+        ));
     } else {
-        None
-    };
-    Identify { match_: true, result, reject_detail, score, study, template }
+        match parse_template_strict(&payload[10..10 + size]) {
+            Ok(t) => template = Some(t),
+            Err(e) => template_error = Some(format!("{} [record {}]", e, hex(&payload[10..10 + size.min(80)]))),
+        }
+    }
+    Identify { match_: true, result, reject_detail, score, study, template, template_error }
 }
 
 /// Commit/delete payload: u16 length (70 + uid len) followed by the template
 /// record and the user id ("name<US>email").
+///
+/// Layout matches libfprint's `encode_finger_id` byte for byte:
+///   [0:2] len LE, [2] 0x43, [3] type=1, [4] finger_index=1, [5] pad,
+///   [6:38] accountid (zero), [38:70] template_id, [70] uid_len,
+///   [71:71+uid_len] uid, [71+uid_len] 0.
 pub fn build_finger_template(template_id: &[u8; 32], user_id: &str) -> Vec<u8> {
     let uid: Vec<u8> = user_id.bytes().take(63).collect();
     let len = 70 + uid.len();
@@ -262,17 +329,15 @@ pub fn build_finger_template(template_id: &[u8; 32], user_id: &str) -> Vec<u8> {
     out[0] = (len & 0xff) as u8;
     out[1] = (len >> 8) as u8;
     out[2] = 0x43;
-    out[3] = 1;
-    out[4] = 1;
-    let mut off = 5usize;
-    off += 32; // account id (zero)
-    out[off..off + 32].copy_from_slice(template_id);
-    off += 32;
-    out[off] = uid.len() as u8;
-    off += 1;
-    out[off..off + uid.len()].copy_from_slice(&uid);
-    off += uid.len();
-    out[off] = 0;
+    out[3] = 1; // record type
+    out[4] = 1; // finger index
+    out[5] = 0; // pad
+    // account id at out[6..38] stays zero; the length prefix is 2 bytes, so
+    // the template-id field begins at 2 + 36 = 38.
+    out[38..70].copy_from_slice(template_id);
+    out[70] = uid.len() as u8;
+    out[71..71 + uid.len()].copy_from_slice(&uid);
+    out[71 + uid.len()] = 0;
     out
 }
 
@@ -296,4 +361,72 @@ pub fn hex(bytes: &[u8]) -> String {
         s.push(DIGITS[(b & 15) as usize] as char);
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commit_record_matches_libfprint_layout() {
+        let tid: [u8; 32] = core::array::from_fn(|i| i as u8);
+        let uid = "lenslite:abc123";
+        let rec = build_finger_template(&tid, uid);
+        assert_eq!(rec.len(), 2 + 70 + uid.len());
+        assert_eq!(u16::from_le_bytes([rec[0], rec[1]]) as usize, 70 + uid.len());
+        assert_eq!(rec[2], 0x43);
+        assert_eq!(rec[3], 1);
+        assert_eq!(rec[4], 1);
+        assert_eq!(rec[5], 0);
+        assert_eq!(&rec[6..38], &[0u8; 32]);
+        assert_eq!(&rec[38..70], &tid);
+        assert_eq!(rec[70], uid.len() as u8);
+        assert_eq!(&rec[71..71 + uid.len()], uid.as_bytes());
+        assert_eq!(rec[71 + uid.len()], 0);
+
+        let t = parse_template_strict(&rec[2..]).unwrap();
+        assert_eq!(t.template_id, tid);
+        assert_eq!(t.user_id, uid);
+        assert_eq!(t.finger_index, 1);
+    }
+
+    #[test]
+    fn finger_list_decodes_valid_and_reports_malformed_entries() {
+        let tid: [u8; 32] = core::array::from_fn(|i| (i + 1) as u8);
+        let rec = build_finger_template(&tid, "lenslite:x");
+        let body = &rec[2..];
+        let mut payload = vec![0u8, 2u8];
+        payload.extend_from_slice(&(body.len() as u16).to_le_bytes());
+        payload.extend_from_slice(body);
+        let bad = [0x43u8, 1, 1, 0, 0];
+        payload.extend_from_slice(&(bad.len() as u16).to_le_bytes());
+        payload.extend_from_slice(&bad);
+
+        let list = parse_finger_list(&payload).unwrap();
+        assert_eq!(list.templates.len(), 1);
+        assert_eq!(list.issues.len(), 1);
+        assert_eq!(list.templates[0].template_id, tid);
+        assert_eq!(list.templates[0].user_id, "lenslite:x");
+    }
+
+    #[test]
+    fn identify_parses_template_record() {
+        let tid = [7u8; 32];
+        let rec = build_finger_template(&tid, "lenslite:y");
+        let body = &rec[2..];
+        let mut payload = vec![0u8];
+        payload.extend_from_slice(&[0, 0]);
+        payload.extend_from_slice(&123u32.to_le_bytes());
+        payload.push(1);
+        payload.extend_from_slice(&(body.len() as u16).to_le_bytes());
+        payload.extend_from_slice(body);
+
+        let id = parse_identify(&payload);
+        assert!(id.match_);
+        assert_eq!(id.score, 123);
+        assert!(id.template_error.is_none());
+        let t = id.template.unwrap();
+        assert_eq!(t.template_id, tid);
+        assert_eq!(t.user_id, "lenslite:y");
+    }
 }

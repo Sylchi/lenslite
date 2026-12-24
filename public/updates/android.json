@@ -1,0 +1,6 @@
+{
+  "versionCode": 1,
+  "versionName": "2.1.0",
+  "apkUrl": "",
+  "notes": "Current Vision Android release. Replace this file on deployment with newer versionCode/versionName, an apkUrl and its sha256 to publish an update."
+}

@@ -1,4 +1,4 @@
-//! LensLite fingerprint daemon (WASI Preview 1).
+//! Vision fingerprint daemon (WASI Preview 1).
 //!
 //! Speaks a newline-delimited JSON protocol on stdin/stdout and drives a
 //! Goodix MOC fingerprint reader through the `lens` host USB capability. The
@@ -21,8 +21,22 @@ use std::io::{BufRead, Write};
 use std::time::{Duration, Instant};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[used]
+#[link_section = "lens.manifest"]
+static LENS_MANIFEST: [u8; include_bytes!("../manifest.json").len()] = *include_bytes!("../manifest.json");
 const EP_OUT: u32 = 0x01;
 const EP_IN: u32 = 0x03;
+
+/// Match libfprint's ACK_TIMEOUT (2s). Data commands get a slightly longer
+/// budget than libfprint's 5s because WebUSB transfers cross two runtimes.
+const ACK_TIMEOUT_MS: u32 = 2000;
+const DATA_TIMEOUT_MS: u32 = 8000;
+/// FINGER_MODE(SET_FINGER_UP) blocks until the finger lifts or the firmware
+/// returns 0xc7 after ~5s. Each command must wait longer than that firmware
+/// timeout so we always get a clean response we can retry from.
+const FINGER_UP_DATA_TIMEOUT_MS: u32 = 9000;
+const FINGER_UP_BUDGET_MS: u64 = 7000;
 
 #[link(wasm_import_module = "lens")]
 extern "C" {
@@ -75,6 +89,10 @@ struct EnrollState {
     tid: [u8; 32],
     stage: u8,
     user_id: String,
+    /// Update succeeded/retried and libfprint's WAIT_FINGER_UP state is due
+    /// before the next capture. Persisting this lets a slow finger lift return
+    /// a retry to the UI instead of killing an in-progress enrollment.
+    awaiting_up: bool,
 }
 
 struct Device {
@@ -85,6 +103,10 @@ struct Device {
     max_stages: u8,
     version: Version,
     templates: Vec<Template>,
+    /// Templates the reader returned that failed decoding, for diagnostics.
+    list_issues: Vec<String>,
+    /// Hex of the last GET_FINGER_LIST payload (capped), for diagnostics.
+    list_raw: String,
     enroll: Option<EnrollState>,
 }
 
@@ -118,18 +140,32 @@ fn default_version() -> Version {
 
 fn recv_package(dev: &mut Device, timeout_ms: u32) -> Result<Option<Package>, Failure> {
     let mut buf = vec![0u8; proto::MAX_PACKAGE];
-    let n = unsafe {
-        usb_bulk_in(dev.handle, EP_IN, buf.as_mut_ptr(), buf.len() as u32, timeout_ms.max(1))
-    };
-    if n < 0 {
-        dev.dirty = true;
-        return Err(Failure::new("usb_error", last_usb_error()));
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1) as u64);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now()).as_millis() as u32;
+        if remaining == 0 {
+            return Ok(None);
+        }
+        let n = unsafe {
+            usb_bulk_in(dev.handle, EP_IN, buf.as_mut_ptr(), buf.len() as u32, remaining.max(1))
+        };
+        if n < 0 {
+            dev.dirty = true;
+            return Err(Failure::new("usb_error", last_usb_error()));
+        }
+        if n == 0 {
+            // Like libfprint, skip zero-length packets and keep waiting inside
+            // the deadline. The host bridge also returns 0 when its wait
+            // expires (leaving an abandoned WebUSB transfer pending), so treat
+            // a 0 near the deadline as the timeout rather than re-submitting.
+            if Instant::now() + Duration::from_millis(50) >= deadline {
+                return Ok(None);
+            }
+            continue;
+        }
+        let pkg = parse_package(&buf[..n as usize]).map_err(|e| Failure::new("protocol", e))?;
+        return Ok(Some(pkg));
     }
-    if n == 0 {
-        return Ok(None);
-    }
-    let pkg = parse_package(&buf[..n as usize]).map_err(|e| Failure::new("protocol", e))?;
-    Ok(Some(pkg))
 }
 
 fn xfer(
@@ -143,34 +179,47 @@ fn xfer(
     let pkt = build_package(cmd0, cmd1, payload, dev.seq);
     dev.seq = dev.seq.wrapping_add(1);
     let sent = unsafe { usb_bulk_out(dev.handle, EP_OUT, pkt.as_ptr(), pkt.len() as u32) };
-    if sent < 0 {
+    if sent < 0 || sent as usize != pkt.len() {
         dev.dirty = true;
-        return Err(Failure::new("usb_error", format!("bulk OUT failed: {}", last_usb_error())));
+        return Err(Failure::new(
+            "usb_error",
+            format!("bulk OUT failed: {} (sent {}/{} bytes)", last_usb_error(), sent, pkt.len()),
+        ));
     }
     let mut acks = 0;
     let mut timeout = ack_timeout_ms;
     loop {
-        let pkg = match recv_package(dev, timeout)? {
-            Some(p) => p,
-            None => {
+        let pkg = match recv_package(dev, timeout) {
+            Ok(Some(p)) => p,
+            Ok(None) => {
+                dev.dirty = true;
                 if acks == 0 {
                     return Err(Failure::new("timeout", "device did not acknowledge the command"));
                 }
                 return Err(Failure::new("timeout", "device did not return a response"));
             }
+            Err(f) => {
+                dev.dirty = true;
+                return Err(f);
+            }
         };
         if pkg.cmd0 == RESPONSE_ACK {
             if pkg.payload.len() < 2 || pkg.payload[1] != cmd0 {
+                dev.dirty = true;
                 return Err(Failure::new("protocol", "unexpected ACK command"));
             }
             acks += 1;
             if acks > 4 {
+                dev.dirty = true;
                 return Err(Failure::new("protocol", "too many ACK packages"));
             }
             timeout = data_timeout_ms;
             continue;
         }
-        if pkg.cmd0 != cmd0 || pkg.cmd1 != cmd1 {
+        // libfprint only matches the response command byte `cmd0`; firmware
+        // does not reliably echo a non-default cmd1 (e.g. SET_FINGER_UP).
+        if pkg.cmd0 != cmd0 {
+            dev.dirty = true;
             return Err(Failure::new(
                 "protocol",
                 format!(
@@ -180,6 +229,70 @@ fn xfer(
             ));
         }
         return Ok(pkg);
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum UpdateOutcome {
+    Advance,
+    Overlap,
+    Rollback,
+}
+
+/// Classify a MOC_CMD0_ENROLL response exactly like libfprint's
+/// `fp_enroll_update_cb`: overlap first, then rollback (result >= 0x80 or the
+/// legacy 0x73 code), otherwise advance the stage.
+fn classify_enroll_update(result: u8, payload: &[u8]) -> Result<UpdateOutcome, String> {
+    if payload.len() < 3 {
+        return Err(format!(
+            "short enroll update response ({} bytes, raw {})",
+            payload.len(),
+            hex(payload)
+        ));
+    }
+    let preoverlay = payload[2];
+    if preoverlay > SENSOR_CONFIG[3] {
+        Ok(UpdateOutcome::Overlap)
+    } else if result >= 0x80 || result == 0x73 {
+        Ok(UpdateOutcome::Rollback)
+    } else {
+        Ok(UpdateOutcome::Advance)
+    }
+}
+
+/// Wait for the enrolled finger to lift, matching libfprint's WAIT_FINGER_UP
+/// state. Returns Ok(true) when lifted, Ok(false) if the caller's short budget
+/// expired while the finger is still down (session stays alive), or Err when
+/// the sensor/USB link failed. Each request gets a fixed timeout larger than
+/// the firmware's ~5s 0xc7 response so we never launch a transfer that our own
+/// deadline cuts off mid-flight.
+fn wait_finger_up(dev: &mut Device, budget_ms: u64) -> Result<bool, Failure> {
+    let started = Instant::now();
+    loop {
+        if started.elapsed().as_millis() as u64 >= budget_ms {
+            return Ok(false);
+        }
+        let pkg = xfer(
+            dev,
+            CMD_FINGER_MODE,
+            CMD1_FINGER_UP,
+            &[0],
+            ACK_TIMEOUT_MS,
+            FINGER_UP_DATA_TIMEOUT_MS,
+        )?;
+        let r = result_of(&pkg);
+        if r == RESULT_OK {
+            return Ok(true);
+        }
+        if r == proto::RESULT_FINGER_UP_TIMEOUT {
+            // Firmware watched for ~5s and the finger is still down; reissue.
+            log("finger mode: finger still down, waiting");
+            continue;
+        }
+        return Err(Failure::new(
+            "protocol",
+            format!("switch finger mode failed: 0x{:02x}", r),
+        ));
     }
 }
 
@@ -202,6 +315,8 @@ fn open_device() -> Result<Device, Failure> {
         max_stages: 12,
         version: default_version(),
         templates: Vec::new(),
+        list_issues: Vec::new(),
+        list_raw: String::new(),
         enroll: None,
     };
     // Goodix MOC needs a USB reset before the first command, like libfprint.
@@ -216,7 +331,7 @@ fn open_device() -> Result<Device, Failure> {
 }
 
 fn init_device(dev: &mut Device) -> Result<(), Failure> {
-    let vp = xfer(dev, CMD_GET_VERSION, CMD1_DEFAULT, &[0], 2000, 2000)?;
+    let vp = xfer(dev, CMD_GET_VERSION, CMD1_DEFAULT, &[0], ACK_TIMEOUT_MS, DATA_TIMEOUT_MS)?;
     let version = parse_version(&vp.payload).map_err(|e| Failure::new("protocol", e))?;
     if version.fw_type != "APP" {
         return Err(Failure::new(
@@ -225,7 +340,7 @@ fn init_device(dev: &mut Device) -> Result<(), Failure> {
         ));
     }
     let cfg = build_sensor_config(dev.max_stages);
-    let cp = xfer(dev, CMD_UPDATE_CONFIG, CMD1_CONFIG_FLASH, &cfg, 2000, 2000)?;
+    let cp = xfer(dev, CMD_UPDATE_CONFIG, CMD1_CONFIG_FLASH, &cfg, ACK_TIMEOUT_MS, DATA_TIMEOUT_MS)?;
     if cp.payload.len() >= 3 && cp.payload[2] > 0 {
         dev.max_prints = cp.payload[2];
     }
@@ -235,10 +350,34 @@ fn init_device(dev: &mut Device) -> Result<(), Failure> {
 }
 
 fn refresh_list(dev: &mut Device) -> Result<(), Failure> {
-    let lp = xfer(dev, CMD_GET_FINGER_LIST, CMD1_DEFAULT, &[0], 2000, 2000)?;
-    let (_, templates) = parse_finger_list(&lp.payload).map_err(|e| Failure::new("protocol", e))?;
-    dev.templates = templates;
+    let lp = xfer(dev, CMD_GET_FINGER_LIST, CMD1_DEFAULT, &[0], ACK_TIMEOUT_MS, DATA_TIMEOUT_MS)?;
+    let list = parse_finger_list(&lp.payload)
+        .map_err(|e| Failure::new("protocol", format!("finger list: {}", e)))?;
+    let count = lp.payload.get(1).copied().unwrap_or(0);
+    dev.templates = list.templates;
+    dev.list_issues = list.issues;
+    dev.list_raw = list.raw;
+    log(&format!(
+        "finger list: reader reports {} record(s), decoded {}{}",
+        count,
+        dev.templates.len(),
+        if dev.list_issues.is_empty() { String::new() } else { format!(", {} invalid", dev.list_issues.len()) }
+    ));
+    for issue in &dev.list_issues {
+        log(&format!("finger list issue: {}", issue));
+    }
+    if dev.templates.is_empty() && dev.list_issues.is_empty() {
+        log(&format!("finger list raw: {}", dev.list_raw));
+    }
     Ok(())
+}
+
+fn list_issues_json(issues: &[String]) -> String {
+    let items: Vec<String> = issues
+        .iter()
+        .map(|i| format!("\"{}\"", json::escape(i)))
+        .collect();
+    format!("[{}]", items.join(","))
 }
 
 fn ensure_device(state: &mut Option<Device>) -> Result<&mut Device, Failure> {
@@ -258,7 +397,7 @@ fn shield(dev: &mut Device, on: bool) {
         return;
     }
     let cmd1 = if on { CMD1_SHIELD_ON } else { CMD1_SHIELD_OFF };
-    if xfer(dev, CMD_PWR_BTN_SHIELD, cmd1, &[], 2000, 2000).is_err() {
+    if xfer(dev, CMD_PWR_BTN_SHIELD, cmd1, &[], ACK_TIMEOUT_MS, DATA_TIMEOUT_MS).is_err() {
         // Best-effort power button shield; a failure here must not mask the
         // real operation's result.
     }
@@ -330,12 +469,19 @@ fn op_info(state: &mut Option<Device>, id: Option<i64>) -> String {
     }
     match ensure_device(state) {
         Ok(dev) => {
+            let diag = if dev.list_issues.is_empty() && !dev.templates.is_empty() {
+                String::new()
+            } else {
+                format!(",\"listRaw\":\"{}\"", dev.list_raw)
+            };
             let fields = format!(
-                "\"op\":\"info\",\"version\":{},\"device\":{{\"maxPrints\":{},\"maxEnrollStages\":{}}},\"templates\":{},\"usb\":{}",
+                "\"op\":\"info\",\"version\":{},\"device\":{{\"maxPrints\":{},\"maxEnrollStages\":{}}},\"templates\":{},\"listIssues\":{}{},\"usb\":{}",
                 version_json(&dev.version),
                 dev.max_prints,
                 dev.max_stages,
                 templates_json(&dev.templates),
+                list_issues_json(&dev.list_issues),
+                diag,
                 usb
             );
             ok_body(id, &fields)
@@ -362,9 +508,11 @@ fn op_list(state: &mut Option<Device>, id: Option<i64>) -> String {
             Ok(()) => ok_body(
                 id,
                 &format!(
-                    "\"op\":\"list\",\"templates\":{},\"maxPrints\":{}",
+                    "\"op\":\"list\",\"templates\":{},\"maxPrints\":{},\"listIssues\":{},\"listRaw\":\"{}\"",
                     templates_json(&dev.templates),
-                    dev.max_prints
+                    dev.max_prints,
+                    list_issues_json(&dev.list_issues),
+                    dev.list_raw
                 ),
             ),
             Err(f) => err_body(id, &f),
@@ -387,7 +535,7 @@ fn op_identify(state: &mut Option<Device>, id: Option<i64>, timeout_ms: u32, exp
         CMD_CAPTURE,
         CMD1_DEFAULT,
         &[1, SENSOR_CONFIG[10], SENSOR_CONFIG[11]],
-        2000,
+        ACK_TIMEOUT_MS,
         timeout_ms.max(1000),
     );
     let cap = match cap {
@@ -404,7 +552,7 @@ fn op_identify(state: &mut Option<Device>, id: Option<i64>, timeout_ms: u32, exp
         }
     };
     let result = result_of(&cap);
-    if result != RESULT_OK {
+    if result >= 0x80 {
         let _ = shield_best_effort(dev, false);
         if result == proto::RESULT_FINGER_UP_TIMEOUT {
             return err_body(id, &Failure::new("no_finger", "no finger detected"));
@@ -424,7 +572,7 @@ fn op_identify(state: &mut Option<Device>, id: Option<i64>, timeout_ms: u32, exp
             &Failure::new("poor_coverage", format!("center your finger (coverage {} < 35)", coverage)),
         );
     }
-    let idp = match xfer(dev, CMD_IDENTIFY, CMD1_DEFAULT, &[0u8; 32], 2000, 5000) {
+    let idp = match xfer(dev, CMD_IDENTIFY, CMD1_DEFAULT, &[0u8; 32], ACK_TIMEOUT_MS, DATA_TIMEOUT_MS) {
         Ok(p) => p,
         Err(f) => {
             let _ = shield_best_effort(dev, false);
@@ -457,6 +605,16 @@ fn op_identify(state: &mut Option<Device>, id: Option<i64>, timeout_ms: u32, exp
             }
             return ok_body(id, &fields);
         }
+        return err_body(
+            id,
+            &Failure::new(
+                "protocol",
+                format!(
+                    "reader matched a stored finger but its template record is malformed: {}",
+                    parsed.template_error.unwrap_or_else(|| "missing template record".to_string())
+                ),
+            ),
+        );
     }
     ok_body(
         id,
@@ -469,8 +627,18 @@ fn op_identify(state: &mut Option<Device>, id: Option<i64>, timeout_ms: u32, exp
 
 fn shield_checked(dev: &mut Device, on: bool) -> Result<(), Failure> {
     let cmd1 = if on { CMD1_SHIELD_ON } else { CMD1_SHIELD_OFF };
-    let pkg = xfer(dev, CMD_PWR_BTN_SHIELD, cmd1, &[], 2000, 2000)?;
-    let _ = result_of(&pkg);
+    let pkg = xfer(dev, CMD_PWR_BTN_SHIELD, cmd1, &[], ACK_TIMEOUT_MS, DATA_TIMEOUT_MS)?;
+    let r = result_of(&pkg);
+    if r >= 0x80 {
+        return Err(Failure::new(
+            "shield",
+            format!(
+                "power button shield {} failed: 0x{:02x}",
+                if on { "on" } else { "off" },
+                r
+            ),
+        ));
+    }
     Ok(())
 }
 
@@ -486,16 +654,19 @@ fn op_enroll_begin(state: &mut Option<Device>, id: Option<i64>) -> String {
         Ok(d) => d,
         Err(f) => return err_body(id, &f),
     };
-    if let Err(f) = refresh_list(dev) {
-        return err_body(id, &f);
-    }
-    if dev.templates.len() >= dev.max_prints as usize {
-        return err_body(id, &Failure::new("full", "fingerprint storage is full"));
-    }
+    // libfprint order: PWR_BTN_SHIELD_ON -> GET_FINGER_LIST -> ENROLL_INIT.
     if let Err(f) = shield_checked(dev, true) {
         return err_body(id, &f);
     }
-    let init = match xfer(dev, CMD_ENROLL_INIT, CMD1_DEFAULT, &[0], 2000, 2000) {
+    if let Err(f) = refresh_list(dev) {
+        let _ = shield_best_effort(dev, false);
+        return err_body(id, &f);
+    }
+    if dev.templates.len() >= dev.max_prints as usize {
+        let _ = shield_best_effort(dev, false);
+        return err_body(id, &Failure::new("full", "fingerprint storage is full"));
+    }
+    let init = match xfer(dev, CMD_ENROLL_INIT, CMD1_DEFAULT, &[0], ACK_TIMEOUT_MS, DATA_TIMEOUT_MS) {
         Ok(p) => p,
         Err(f) => {
             let _ = shield_best_effort(dev, false);
@@ -509,7 +680,18 @@ fn op_enroll_begin(state: &mut Option<Device>, id: Option<i64>) -> String {
     }
     let mut tid = [0u8; 32];
     tid.copy_from_slice(&init.payload[1..33]);
-    dev.enroll = Some(EnrollState { tid, stage: 0, user_id: String::new() });
+    dev.enroll = Some(EnrollState {
+        tid,
+        stage: 0,
+        user_id: String::new(),
+        awaiting_up: false,
+    });
+    log(&format!(
+        "enroll begin: template {} stages {} max prints {}",
+        hex(&tid),
+        dev.max_stages,
+        dev.max_prints
+    ));
     ok_body(
         id,
         &format!(
@@ -529,17 +711,51 @@ fn op_enroll_capture(state: &mut Option<Device>, id: Option<i64>, timeout_ms: u3
         return err_body(id, &Failure::new("no_enrollment", "call enroll_begin first"));
     }
     let stage_before = dev.enroll.as_ref().unwrap().stage;
+    // libfprint's WAIT_FINGER_UP state precedes the next CAPTURE. Waiting here
+    // instead of only inline means a slow lift returns "lift" to the UI and
+    // keeps the enrollment session alive.
+    if dev.enroll.as_ref().unwrap().awaiting_up {
+        match wait_finger_up(dev, FINGER_UP_BUDGET_MS) {
+            Ok(true) => {
+                if let Some(e) = dev.enroll.as_mut() {
+                    e.awaiting_up = false;
+                }
+            }
+            Ok(false) => {
+                return ok_body(
+                    id,
+                    &format!(
+                        "\"op\":\"enroll_capture\",\"retry\":true,\"reason\":\"lift\",\"stage\":{},\"stages\":{}",
+                        stage_before, dev.max_stages
+                    ),
+                );
+            }
+            Err(f) => {
+                dev.enroll = None;
+                if f.code == "timeout" {
+                    return err_body(
+                        id,
+                        &Failure::new("no_finger", "finger did not lift before the timeout"),
+                    );
+                }
+                let _ = shield_best_effort(dev, false);
+                return err_body(id, &f);
+            }
+        }
+    }
     let cap = match xfer(
         dev,
         CMD_CAPTURE,
         CMD1_DEFAULT,
         &[0, SENSOR_CONFIG[4], SENSOR_CONFIG[5]],
-        2000,
+        ACK_TIMEOUT_MS,
         timeout_ms.max(1000),
     ) {
         Ok(p) => p,
         Err(f) => {
             if f.code == "timeout" {
+                // The host-side transfer is still pending until reset; we must
+                // drop/reset the device and restart enrollment.
                 dev.dirty = true;
                 dev.enroll = None;
                 return err_body(id, &Failure::new("no_finger", "no finger detected before the timeout"));
@@ -560,15 +776,35 @@ fn op_enroll_capture(state: &mut Option<Device>, id: Option<i64>, timeout_ms: u3
         } else {
             "coverage"
         };
+        // Return to a clean lifted-finger state before the next attempt.
+        if let Some(e) = dev.enroll.as_mut() {
+            e.awaiting_up = true;
+        }
+        log(&format!(
+            "enroll stage {}/{}: capture rejected reason {} result=0x{:02x} q={} cov={}",
+            stage_before + 1,
+            dev.max_stages,
+            reason,
+            result,
+            quality,
+            coverage
+        ));
         return ok_body(
             id,
             &format!(
-                "\"op\":\"enroll_capture\",\"retry\":true,\"reason\":\"{}\",\"quality\":{},\"coverage\":{},\"stage\":{},\"stages\":{}",
-                reason, quality, coverage, stage_before, dev.max_stages
+                "\"op\":\"enroll_capture\",\"retry\":true,\"reason\":\"{}\",\"quality\":{},\"coverage\":{},\"result\":{},\"stage\":{},\"stages\":{}",
+                reason, quality, coverage, result, stage_before, dev.max_stages
             ),
         );
     }
-    let up = match xfer(dev, CMD_ENROLL, CMD1_DEFAULT, &[1, SENSOR_CONFIG[2], SENSOR_CONFIG[3]], 2000, 2000) {
+    let up = match xfer(
+        dev,
+        CMD_ENROLL,
+        CMD1_DEFAULT,
+        &[1, SENSOR_CONFIG[2], SENSOR_CONFIG[3]],
+        ACK_TIMEOUT_MS,
+        DATA_TIMEOUT_MS,
+    ) {
         Ok(p) => p,
         Err(f) => {
             let _ = shield_best_effort(dev, false);
@@ -577,65 +813,64 @@ fn op_enroll_capture(state: &mut Option<Device>, id: Option<i64>, timeout_ms: u3
         }
     };
     let eresult = result_of(&up);
-    if eresult >= 0x80 {
-        return ok_body(
-            id,
-            &format!(
-                "\"op\":\"enroll_capture\",\"retry\":true,\"reason\":\"rollback\",\"stage\":{},\"stages\":{}",
-                stage_before, dev.max_stages
-            ),
-        );
-    }
+    let outcome = match classify_enroll_update(eresult, &up.payload) {
+        Ok(o) => o,
+        Err(e) => {
+            let _ = shield_best_effort(dev, false);
+            dev.enroll = None;
+            return err_body(id, &Failure::new("protocol", e));
+        }
+    };
+    let overlay = up.payload.get(1).copied().unwrap_or(0);
     let preoverlay = up.payload.get(2).copied().unwrap_or(0);
-    if preoverlay > SENSOR_CONFIG[3] {
-        return ok_body(
-            id,
-            &format!(
-                "\"op\":\"enroll_capture\",\"retry\":true,\"reason\":\"overlap\",\"stage\":{},\"stages\":{}",
-                stage_before, dev.max_stages
-            ),
-        );
+    log(&format!(
+        "enroll stage {}/{}: update result=0x{:02x} overlay={} preoverlay={} -> {:?}",
+        stage_before + 1,
+        dev.max_stages,
+        eresult,
+        overlay,
+        preoverlay,
+        outcome
+    ));
+    match outcome {
+        UpdateOutcome::Overlap => {
+            if let Some(e) = dev.enroll.as_mut() {
+                e.awaiting_up = true;
+            }
+            return ok_body(
+                id,
+                &format!(
+                    "\"op\":\"enroll_capture\",\"retry\":true,\"reason\":\"overlap\",\"overlay\":{},\"preoverlay\":{},\"stage\":{},\"stages\":{}",
+                    overlay, preoverlay, stage_before, dev.max_stages
+                ),
+            );
+        }
+        UpdateOutcome::Rollback => {
+            if let Some(e) = dev.enroll.as_mut() {
+                e.awaiting_up = true;
+            }
+            return ok_body(
+                id,
+                &format!(
+                    "\"op\":\"enroll_capture\",\"retry\":true,\"reason\":\"rollback\",\"result\":{},\"stage\":{},\"stages\":{}",
+                    eresult, stage_before, dev.max_stages
+                ),
+            );
+        }
+        UpdateOutcome::Advance => {}
     }
     let stage = stage_before + 1;
-    {
-        let e = dev.enroll.as_mut().unwrap();
-        e.stage = stage;
-    }
     let complete = stage >= dev.max_stages;
-    if !complete {
-        // Wait for the finger to lift before the next sample (bounded).
-        let wait_until = Instant::now() + Duration::from_millis(8000);
-        loop {
-            let remaining = wait_until.saturating_duration_since(Instant::now()).as_millis() as u32;
-            if remaining < 100 {
-                break;
-            }
-            match xfer(dev, CMD_FINGER_MODE, CMD1_FINGER_UP, &[0], 2000, remaining.min(10000)) {
-                Ok(p) => {
-                    let r = result_of(&p);
-                    if r == RESULT_OK {
-                        break;
-                    }
-                    if r != proto::RESULT_FINGER_UP_TIMEOUT {
-                        break;
-                    }
-                }
-                Err(f) => {
-                    if f.code == "timeout" {
-                        dev.dirty = true;
-                        dev.enroll = None;
-                        return err_body(id, &Failure::new("no_finger", "finger did not lift before the timeout"));
-                    }
-                    break;
-                }
-            }
-        }
+    if let Some(e) = dev.enroll.as_mut() {
+        e.stage = stage;
+        // libfprint skips WAIT_FINGER_UP once enrollment is complete.
+        e.awaiting_up = !complete;
     }
     ok_body(
         id,
         &format!(
-            "\"op\":\"enroll_capture\",\"retry\":false,\"complete\":{},\"stage\":{},\"stages\":{},\"quality\":{},\"coverage\":{}",
-            complete, stage, dev.max_stages, quality, coverage
+            "\"op\":\"enroll_capture\",\"retry\":false,\"complete\":{},\"stage\":{},\"stages\":{},\"quality\":{},\"coverage\":{},\"overlay\":{},\"preoverlay\":{}",
+            complete, stage, dev.max_stages, quality, coverage, overlay, preoverlay
         ),
     )
 }
@@ -645,14 +880,35 @@ fn op_enroll_commit(state: &mut Option<Device>, id: Option<i64>, user_id: &str) 
         Ok(d) => d,
         Err(f) => return err_body(id, &f),
     };
-    let (tid, _stage) = match dev.enroll.as_ref() {
-        Some(e) => (e.tid, e.stage),
+    let (tid, stage, awaiting_up) = match dev.enroll.as_ref() {
+        Some(e) => (e.tid, e.stage, e.awaiting_up),
         None => return err_body(id, &Failure::new("no_enrollment", "call enroll_begin first")),
     };
     if user_id.is_empty() {
         return err_body(id, &Failure::new("invalid", "user_id is required"));
     }
-    let dup = match xfer(dev, CMD_CHECK_DUPLICATE, CMD1_DEFAULT, &[1, SENSOR_CONFIG[2], SENSOR_CONFIG[3]], 2000, 2000) {
+    if stage < dev.max_stages || awaiting_up {
+        let _ = shield_best_effort(dev, false);
+        dev.enroll = None;
+        return err_body(
+            id,
+            &Failure::new(
+                "incomplete",
+                format!("enrollment incomplete ({}/{} stages)", stage, dev.max_stages),
+            ),
+        );
+    }
+    // libfprint CHECK4DUPLICATE payload is the same 3-byte dummy buffer:
+    // [0, config[4], config[5]]. The old [1, config[2], config[3]] made the
+    // sensor answer as a duplicate even for a fresh finger.
+    let dup = match xfer(
+        dev,
+        CMD_CHECK_DUPLICATE,
+        CMD1_DEFAULT,
+        &[0, SENSOR_CONFIG[4], SENSOR_CONFIG[5]],
+        ACK_TIMEOUT_MS,
+        DATA_TIMEOUT_MS,
+    ) {
         Ok(p) => p,
         Err(f) => {
             let _ = shield_best_effort(dev, false);
@@ -660,13 +916,20 @@ fn op_enroll_commit(state: &mut Option<Device>, id: Option<i64>, user_id: &str) 
             return err_body(id, &f);
         }
     };
-    if result_of(&dup) != RESULT_OK {
+    let dup_result = result_of(&dup);
+    if dup_result != RESULT_OK {
         let _ = shield_best_effort(dev, false);
         dev.enroll = None;
-        return err_body(id, &Failure::new("duplicate", "this finger is already enrolled"));
+        return err_body(
+            id,
+            &Failure::new(
+                "duplicate",
+                format!("this finger is already enrolled (check duplicate result 0x{:02x})", dup_result),
+            ),
+        );
     }
     let payload = build_finger_template(&tid, user_id);
-    let committed = match xfer(dev, CMD_COMMIT, CMD1_DEFAULT, &payload, 2000, 2000) {
+    let committed = match xfer(dev, CMD_COMMIT, CMD1_DEFAULT, &payload, ACK_TIMEOUT_MS, DATA_TIMEOUT_MS) {
         Ok(p) => p,
         Err(f) => {
             let _ = shield_best_effort(dev, false);
@@ -685,19 +948,30 @@ fn op_enroll_commit(state: &mut Option<Device>, id: Option<i64>, user_id: &str) 
     }
     let _ = shield_best_effort(dev, false);
     dev.enroll = None;
+    // COMMIT already succeeded; a post-commit list refresh failure must not
+    // turn a stored template into a reported enrollment failure.
     if let Err(f) = refresh_list(dev) {
-        return err_body(id, &f);
+        log(&format!("enroll commit: post-commit list refresh failed: {}", f.message));
+        dev.list_issues = vec![format!("post-commit list refresh failed: {}", f.message)];
+        if !dev.templates.iter().any(|t| t.template_id == tid) {
+            dev.templates.push(Template {
+                finger_index: 1,
+                template_id: tid,
+                user_id: user_id.to_string(),
+            });
+        }
     }
     let (name, email) = split_user_id(user_id);
     ok_body(
         id,
         &format!(
-            "\"op\":\"enroll_commit\",\"templateId\":\"{}\",\"userId\":\"{}\",\"name\":\"{}\",\"email\":\"{}\",\"templates\":{}",
+            "\"op\":\"enroll_commit\",\"templateId\":\"{}\",\"userId\":\"{}\",\"name\":\"{}\",\"email\":\"{}\",\"templates\":{},\"listIssues\":{}",
             hex(&tid),
             json::escape(user_id),
             json::escape(&name),
             json::escape(&email),
-            templates_json(&dev.templates)
+            templates_json(&dev.templates),
+            list_issues_json(&dev.list_issues)
         ),
     )
 }
@@ -717,19 +991,59 @@ fn op_delete_all(state: &mut Option<Device>, id: Option<i64>) -> String {
         Ok(d) => d,
         Err(f) => return err_body(id, &f),
     };
-    let pkg = match xfer(dev, CMD_DELETE_TEMPLATE, CMD1_DELETE_ALL, &[], 2000, 2000) {
+    let pkg = match xfer(dev, CMD_DELETE_TEMPLATE, CMD1_DELETE_ALL, &[], ACK_TIMEOUT_MS, DATA_TIMEOUT_MS) {
         Ok(p) => p,
-        Err(f) => return err_body(id, &f),
+        Err(f) => {
+            log(&format!("delete_all: command failed: {}", f.message));
+            return err_body(id, &f);
+        }
     };
     let r = result_of(&pkg);
+    log(&format!("delete_all: result=0x{:02x}", r));
     if r >= 0x80 && r != proto::RESULT_NO_SUCH_ID {
         return err_body(id, &Failure::new("delete", format!("delete failed: 0x{:02x}", r)));
     }
     dev.enroll = None;
-    if let Err(f) = refresh_list(dev) {
-        return err_body(id, &f);
+    match refresh_list(dev) {
+        Ok(()) => {
+            if !dev.templates.is_empty() {
+                return err_body(
+                    id,
+                    &Failure::new(
+                        "delete",
+                        format!(
+                            "reader still reports {} template(s) after delete_all",
+                            dev.templates.len()
+                        ),
+                    ),
+                );
+            }
+            ok_body(
+                id,
+                &format!(
+                    "\"op\":\"delete_all\",\"templates\":{},\"listVerified\":true,\"listIssues\":{}",
+                    templates_json(&dev.templates),
+                    list_issues_json(&dev.list_issues)
+                ),
+            )
+        }
+        Err(f) => {
+            // The delete command itself succeeded; report that honestly and
+            // surface the failed list re-read instead of pretending we know
+            // the storage is empty.
+            log(&format!("delete_all: post-delete list refresh failed: {}", f.message));
+            let issue = format!("post-delete list refresh failed: {}", f.message);
+            dev.templates.clear();
+            dev.list_issues = vec![issue.clone()];
+            ok_body(
+                id,
+                &format!(
+                    "\"op\":\"delete_all\",\"templates\":[],\"listVerified\":false,\"listIssues\":{}",
+                    list_issues_json(&dev.list_issues)
+                ),
+            )
+        }
     }
-    ok_body(id, "\"op\":\"delete_all\",\"templates\":[]")
 }
 
 fn handle_request(state: &mut Option<Device>, line: &str) -> String {
@@ -771,6 +1085,56 @@ fn handle_request(state: &mut Option<Device>, line: &str) -> String {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enroll_update_classification_matches_libfprint() {
+        // Normal advance (result OK, preoverlay 0x20 <= 0x50).
+        let payload = [0x00, 0x30, 0x20];
+        assert_eq!(classify_enroll_update(0x00, &payload), Ok(UpdateOutcome::Advance));
+
+        // Overlap is checked before rollback, matching fp_enroll_update_cb.
+        let payload = [0x80, 0x30, 0x51];
+        assert_eq!(classify_enroll_update(0x80, &payload), Ok(UpdateOutcome::Overlap));
+
+        // result >= 0x80 means rollback.
+        let payload = [0x80, 0x30, 0x20];
+        assert_eq!(classify_enroll_update(0x80, &payload), Ok(UpdateOutcome::Rollback));
+
+        // Legacy 0x73 code is treated as rollback even though < 0x80.
+        let payload = [0x73, 0x30, 0x20];
+        assert_eq!(classify_enroll_update(0x73, &payload), Ok(UpdateOutcome::Rollback));
+
+        // Short responses are protocol errors, never silently accepted.
+        assert!(classify_enroll_update(0x00, &[0x00, 0x01]).is_err());
+    }
+
+    #[test]
+    fn enroll_protocol_payloads_match_libfprint() {
+        // Capture (enroll): [0, config[4], config[5]].
+        assert_eq!(&[0u8, SENSOR_CONFIG[4], SENSOR_CONFIG[5]], &[0, 0x0f, 0x41]);
+        // Enroll update: [1, config[2], config[3]].
+        assert_eq!(&[1u8, SENSOR_CONFIG[2], SENSOR_CONFIG[3]], &[1, 0x64, 0x50]);
+        // Check duplicate: [0, config[4], config[5]] (not config[2]/config[3]).
+        assert_eq!(&[0u8, SENSOR_CONFIG[4], SENSOR_CONFIG[5]], &[0, 0x0f, 0x41]);
+    }
+}
+
+
+const UI_BODY: &str = r#"{"type":"stack","gap":3,"children":[{"type":"grid","cols":2,"children":[{"type":"panel","label":"Daemon pod","statusDot":{"path":"pod.running"},"value":{"when":{"path":"pod.name"},"then":{"concat":[{"path":"pod.ns"},"/",{"path":"pod.name"}]},"else":"not scheduled"},"detail":{"when":{"path":"pod.name"},"then":{"when":{"path":"pod.running"},"then":"WASI Preview 1 module verified and running","else":{"concat":["pod ",{"path":"pod.status"}]}},"else":"waiting for controller"}},{"type":"panel","label":"Reader","value":{"path":"fingerprint.readerName","default":"No reader connected"},"detail":{"path":"fingerprint.fwVersion","default":"WebUSB · Goodix MOC"}}]},{"type":"callout","tone":"error","text":{"path":"fingerprint.error"},"when":{"path":"fingerprint.error"}},{"type":"callout","tone":"info","text":{"concat":["Enrollment in progress — touch the reader repeatedly (",{"path":"fingerprint.enrollStage"},"/",{"path":"fingerprint.enrollStages","default":12},").",{"when":{"path":"fingerprint.error"},"then":{"concat":[" · ",{"path":"fingerprint.error"}]},"else":""}]},"when":{"path":"fingerprint.enrolling"}},{"type":"row","wrap":true,"children":[{"type":"button","label":"Connect reader","icon":"usb","variant":"outline","action":{"id":"connect-reader","capability":"lens.host.usb-request.v1"}},{"type":"button","label":"Refresh info","icon":"refresh","variant":"outline","action":{"id":"refresh-info","rpc":"info","capability":"lens.host.fingerprint-reader.v1"},"disabled":{"any":[{"path":"fingerprint.busy"},{"not":{"path":"pod.running"}}]},"pending":{"path":"fingerprint.busy","equals":"info"}},{"type":"button","label":{"when":{"path":"fingerprint.busy","equals":"verify"},"then":"Touch reader…","else":"Verify fingerprint"},"icon":"scan","variant":"default","action":{"id":"verify","rpc":"identify","capability":"lens.host.device-identity.v1"},"disabled":{"any":[{"path":"fingerprint.busy"},{"path":"fingerprint.enrolling"}]},"pending":{"path":"fingerprint.busy","equals":"verify"}},{"type":"button","label":{"when":{"path":"fingerprint.enrolling"},"then":"Enrolling…","else":"Enroll finger"},"icon":"fingerprint","variant":"outline","action":{"id":"enroll","capability":"lens.host.device-identity.v1"},"disabled":{"any":[{"path":"fingerprint.busy"},{"path":"fingerprint.enrolling"}]},"pending":{"path":"fingerprint.enrolling"}},{"type":"button","label":"Cancel","variant":"outline","action":{"id":"cancel-enroll"},"when":{"path":"fingerprint.enrolling"}},{"type":"button","label":"Clear templates","icon":"trash","variant":"outline","action":{"id":"delete-all","rpc":"delete_all","capability":"lens.host.fingerprint-reader.v1"},"disabled":{"any":[{"path":"fingerprint.busy"},{"path":"fingerprint.enrolling"}]},"pending":{"path":"fingerprint.busy","equals":"delete"}}]},{"type":"stats","items":[{"label":"Max prints","value":{"path":"fingerprint.maxPrints","default":20},"mono":true},{"label":"Device templates","value":{"count":{"path":"fingerprint.templates"}},"mono":true},{"label":"Last verified","value":{"coalesce":[{"path":"fingerprint.verifiedAt"},{"path":"device.fpVerifiedAt"}]},"format":"timeAgo"}]},{"type":"table","path":"fingerprint.templates","when":{"path":"fingerprint.templates","truthy":true},"columns":["User ID","Template","Bound"],"row":[{"type":"text","text":{"path":"row.userId"},"mono":true,"tone":"strong"},{"type":"text","text":{"path":"row.templateId"},"mono":true,"tone":"muted"},{"type":"badge","label":"this device","icon":"check","tone":"success","when":{"any":[{"path":"row.templateId","equalsPath":"device.fpTemplateId"},{"path":"row.userId","equalsPath":"device.fpUserId"}]},"fallback":{"type":"text","text":"—","tone":"muted"}}]},{"type":"empty","text":"The reader reports no enrolled templates. Enroll a finger to bind it to this device.","when":{"all":[{"not":{"path":"fingerprint.templates","truthy":true}},{"path":"fingerprint.status","equals":"connected"}]}}]}"#;
+
+fn ui_event(revision: u64) -> String {
+    let mut line = String::new();
+    line.push_str("{\"event\":\"ui\",\"protocol\":\"lenslite-ui/v1\",\"surface\":\"fingerprint.reader\",\"revision\":");
+    line.push_str(&revision.to_string());
+    line.push_str(",\"title\":\"Fingerprint hardware identity\",\"icon\":\"fingerprint\",\"iconTone\":\"emerald\",\"badge\":{\"label\":\"session verified\",\"icon\":\"shield\",\"tone\":\"success\",\"when\":{\"path\":\"fingerprint.ready\"}},\"help\":{\"title\":\"Goodix reader via WASI daemon\",\"label\":\"How fingerprint identity works\",\"paragraphs\":[\"The signed fingerprint-daemon WASI Preview 1 pod in kube-system owns the Goodix protocol and talks to the USB reader through the page's WebUSB handle. Matching happens on the sensor; the daemon never receives raw fingerprints.\",\"A fresh match unlocks invites and joins for 10 minutes.\"]},\"body\":");
+    line.push_str(UI_BODY);
+    line.push('}');
+    line
+}
+
 fn main() {
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
@@ -779,6 +1143,9 @@ fn main() {
         "{{\"event\":\"ready\",\"service\":\"fingerprint-daemon\",\"version\":\"{}\",\"wasi\":\"preview1\"}}",
         VERSION
     );
+    let mut revision: u64 = 0;
+    let _ = writeln!(out, "{}", ui_event(revision));
+    revision += 1;
     let _ = out.flush();
 
     let stdin = std::io::stdin();
@@ -796,10 +1163,13 @@ fn main() {
                 }
                 let resp = handle_request(&mut state, trimmed);
                 let _ = writeln!(out, "{}", resp);
+                let _ = writeln!(out, "{}", ui_event(revision));
+                revision += 1;
                 let _ = out.flush();
             }
             Err(e) => {
                 let _ = writeln!(out, "{{\"ok\":false,\"code\":\"io\",\"error\":\"stdin: {}\"}}", json::escape(&e.to_string()));
+                let _ = writeln!(out, "{}", ui_event(revision));
                 let _ = out.flush();
                 break;
             }

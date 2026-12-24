@@ -2,7 +2,7 @@
 name = "fingerprint-daemon"
 version = "0.1.0"
 edition = "2021"
-description = "Goodix MOC fingerprint daemon — WASI Preview 1 module for the LensLite cluster"
+description = "Goodix MOC fingerprint daemon — WASI Preview 1 module for the Vision cluster"
 license = "MIT"
 
 [[bin]]

@@ -1,4 +1,4 @@
-/* LensLite service worker: a push inbox and doorbell. Push payloads are
+/* Vision service worker: a push inbox and doorbell. Push payloads are
  * encrypted by the sender with this browser's subscription keys; the worker
  * only stores them in the origin's IndexedDB until the console picks them up,
  * and shows a notification when the tab is closed/backgrounded. */
@@ -11,6 +11,26 @@ self.addEventListener("install", () => {
 
 self.addEventListener("activate", (event) => {
   event.waitUntil(self.clients.claim());
+});
+
+/* Static hosts such as GitHub Pages cannot send custom response headers.
+ * Navigation responses pass through this worker with COOP/COEP attached so
+ * SharedArrayBuffer and WASI threads become available after one reload. */
+self.addEventListener("fetch", (event) => {
+  const req = event.request;
+  if (req.method !== "GET" || req.mode !== "navigate")
+    return;
+  event.respondWith(
+    fetch(req).then((res) => {
+      if (!res || res.type === "opaque" || res.status === 0)
+        return res;
+      const headers = new Headers(res.headers);
+      headers.set("Cross-Origin-Opener-Policy", "same-origin");
+      headers.set("Cross-Origin-Embedder-Policy", "require-corp");
+      headers.set("Cross-Origin-Resource-Policy", "cross-origin");
+      return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
+    }),
+  );
 });
 
 function openPushDb() {
@@ -59,13 +79,13 @@ self.addEventListener("push", (event) => {
   const signal = payload && payload.signal ? payload.signal : null;
   const kind = (signal && signal.kind) || payload.kind || "signal";
   const sender = (signal && signal.from && signal.from.name) || payload.name || "A device";
-  const title = (signal && signal.title) || "LensLite device doorbell";
+  const title = (signal && signal.title) || "Vision device doorbell";
   const body =
     (signal && signal.body) ||
     (kind === "join"
-      ? sender + " is asking to join your cluster. Open LensLite to approve the mutual challenge."
+      ? sender + " is asking to join your cluster. Open Vision to approve the mutual challenge."
       : kind === "accept"
-        ? sender + " accepted your invite. Open LensLite to finish the direct connection."
+        ? sender + " accepted your invite. Open Vision to finish the direct connection."
         : kind === "wake"
           ? sender + " is trying to reach your cluster."
           : sender + " rang the doorbell.");
@@ -84,7 +104,7 @@ self.addEventListener("push", (event) => {
         body,
         tag: "lenslite-" + kind,
         renotify: true,
-        data: { url: "/", kind },
+        data: { url: self.registration.scope || "/", kind },
       }),
     ]),
   );
@@ -92,7 +112,7 @@ self.addEventListener("push", (event) => {
 
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
-  const target = (event.notification.data && event.notification.data.url) || "/";
+  const target = (event.notification.data && event.notification.data.url) || self.registration.scope || "/";
   event.waitUntil(
     self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((list) => {
       for (const client of list) {

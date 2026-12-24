@@ -1,9 +1,8 @@
-/*! LensKube — the kubectl + shell engine behind LensLite's terminal.
- *  The same source runs in two places:
- *    - inside the WebContainer as /mesh/kube-core.js (required by shell.js)
- *    - in the console page (LensKube global), drives the in-browser terminal
- *  It never touches the DOM or Node APIs directly: everything it needs comes
- *  from the host object passed to `new Shell(host, io, opts)`:
+/*! LensKube — the kubectl + shell engine behind Vision's terminal.
+ *  The console invokes it directly with a browser-native host object; the
+ *  same source can also run as a plain JS module. It never touches the DOM or
+ *  Node APIs directly: everything it needs comes from the host object passed
+ *  to `new Shell(host, io, opts)`:
  *    host.state()               -> Promise<snapshot>       (cluster view)
  *    host.call(op, payload)     -> Promise<{ ok, ... }>    (mutations + logs)
  *    host.fs.{read,write,list,isDir}                        (shell filesystem)
@@ -99,7 +98,7 @@
     'no-headers': 'no-headers', 'ignore-not-found': 'ignore-not-found',
     current: 'current', help: 'help', h: 'help', short: 'short', client: 'client',
   };
-  var VALUE_FLAGS = { namespace: 1, output: 1, tail: 1, replicas: 1, file: 1, image: 1, name: 1, port: 1, 'target-port': 1, type: 1, selector: 1 };
+  var VALUE_FLAGS = { namespace: 1, output: 1, tail: 1, replicas: 1, file: 1, image: 1, name: 1, port: 1, 'target-port': 1, type: 1, selector: 1, verb: 1, resource: 1, 'api-group': 1, clusterrole: 1, role: 1, 'from-literal': 1, 'from-file': 1, user: 1, group: 1, serviceaccount: 1 };
 
   /* shortMap overrides a short flag's meaning per command, e.g. logs uses
      { f: 'follow' } while apply uses { f: 'file' }. */
@@ -278,8 +277,51 @@
     pvc: 'pvcs', pvcs: 'pvcs', persistentvolumeclaim: 'pvcs', persistentvolumeclaims: 'pvcs',
     pv: 'pvs', pvs: 'pvs', persistentvolume: 'pvs', persistentvolumes: 'pvs',
     sc: 'storageclasses', storageclass: 'storageclasses', storageclasses: 'storageclasses',
+    sa: 'serviceaccounts', serviceaccount: 'serviceaccounts', serviceaccounts: 'serviceaccounts',
+    secret: 'secrets', secrets: 'secrets',
+    cm: 'configmaps', configmap: 'configmaps', configmaps: 'configmaps',
+    clusterrole: 'clusterroles', clusterroles: 'clusterroles',
+    role: 'roles', roles: 'roles',
+    clusterrolebinding: 'clusterrolebindings', clusterrolebindings: 'clusterrolebindings',
+    rolebinding: 'rolebindings', rolebindings: 'rolebindings',
+    vwc: 'validatingwebhookconfigurations', validatingwebhookconfiguration: 'validatingwebhookconfigurations', validatingwebhookconfigurations: 'validatingwebhookconfigurations',
+    mwc: 'mutatingwebhookconfigurations', mutatingwebhookconfiguration: 'mutatingwebhookconfigurations', mutatingwebhookconfigurations: 'mutatingwebhookconfigurations',
+    certificate: 'certificates', certificates: 'certificates', cert: 'certificates', certs: 'certificates',
+    certificaterequest: 'certificaterequests', certificaterequests: 'certificaterequests', cr: 'certificaterequests', crs: 'certificaterequests',
+    issuer: 'issuers', issuers: 'issuers', iss: 'issuers',
+    clusterissuer: 'clusterissuers', clusterissuers: 'clusterissuers', ciss: 'clusterissuers',
+    gatewayclass: 'gatewayclasses', gatewayclasses: 'gatewayclasses', gc: 'gatewayclasses', gwc: 'gatewayclasses',
+    gateway: 'gateways', gateways: 'gateways', gtw: 'gateways', gw: 'gateways',
+    httproute: 'httproutes', httproutes: 'httproutes', hr: 'httproutes',
+    grpcroute: 'grpcroutes', grpcroutes: 'grpcroutes', gr: 'grpcroutes',
+    ciliumnetworkpolicy: 'ciliumnetworkpolicies', ciliumnetworkpolicies: 'ciliumnetworkpolicies', cnp: 'ciliumnetworkpolicies',
+    ciliumegressgatewaypolicy: 'ciliumegressgatewaypolicies', ciliumegressgatewaypolicies: 'ciliumegressgatewaypolicies', cegp: 'ciliumegressgatewaypolicies',
+    cephcluster: 'cephclusters', cephclusters: 'cephclusters', cc: 'cephclusters',
+    cephblockpool: 'cephblockpools', cephblockpools: 'cephblockpools', cbp: 'cephblockpools',
+    cephfilesystem: 'cephfilesystems', cephfilesystems: 'cephfilesystems', cfs: 'cephfilesystems',
+    fcmingress: 'fcmingresses', fcmingresses: 'fcmingresses', fcmi: 'fcmingresses',
+    gitrepository: 'gitrepositories', gitrepositories: 'gitrepositories', gitrepo: 'gitrepositories', gitrepos: 'gitrepositories',
+    ocirepository: 'ocirepositories', ocirepositories: 'ocirepositories', ocirepo: 'ocirepositories', ocirepos: 'ocirepositories',
+    helmrepository: 'helmrepositories', helmrepositories: 'helmrepositories', helmrepo: 'helmrepositories', helmrepos: 'helmrepositories',
+    helmchart: 'helmcharts', helmcharts: 'helmcharts', hc: 'helmcharts',
+    kustomization: 'kustomizations', kustomizations: 'kustomizations', ks: 'kustomizations',
+    helmrelease: 'helmreleases', helmreleases: 'helmreleases', hr: 'helmreleases',
   };
   function kindOf(token) { return SHORT_KINDS[String(token || '').toLowerCase()] || null; }
+  function multiFlags(args, name) {
+    var out = [];
+    args = args || [];
+    for (var i = 0; i < args.length; i++) {
+      var a = String(args[i]);
+      if (a === '--' + name) { if (i + 1 < args.length) out.push(String(args[++i])); }
+      else if (a.indexOf('--' + name + '=') === 0) out.push(a.slice(name.length + 3));
+    }
+    return out;
+  }
+  function splitCommaList(v) {
+    if (v == null) return [];
+    return String(v).split(',').map(function (x) { return x.trim(); }).filter(function (x) { return x.length; });
+  }
   function splitType(target) {
     var i = String(target).indexOf('/');
     if (i < 0) return { type: target, name: '' };
@@ -290,6 +332,31 @@
       pods: 'pods', deployments: 'deployments.apps', services: 'services', namespaces: 'namespaces',
       events: 'events', nodes: 'nodes', pvcs: 'persistentvolumeclaims', pvs: 'persistentvolumes',
       storageclasses: 'storageclasses.storage.k8s.io',
+      serviceaccounts: 'serviceaccounts', secrets: 'secrets', configmaps: 'configmaps',
+      clusterroles: 'clusterroles.rbac.authorization.k8s.io', roles: 'roles.rbac.authorization.k8s.io',
+      clusterrolebindings: 'clusterrolebindings.rbac.authorization.k8s.io', rolebindings: 'rolebindings.rbac.authorization.k8s.io',
+      validatingwebhookconfigurations: 'validatingwebhookconfigurations.admissionregistration.k8s.io',
+      mutatingwebhookconfigurations: 'mutatingwebhookconfigurations.admissionregistration.k8s.io',
+      certificates: 'certificates.cert-manager.io',
+      certificaterequests: 'certificaterequests.cert-manager.io',
+      issuers: 'issuers.cert-manager.io',
+      clusterissuers: 'clusterissuers.cert-manager.io',
+      gatewayclasses: 'gatewayclass.gateway.networking.k8s.io',
+      gateways: 'gateway.gateway.networking.k8s.io',
+      httproutes: 'httproute.gateway.networking.k8s.io',
+      grpcroutes: 'grpcroute.gateway.networking.k8s.io',
+      ciliumnetworkpolicies: 'ciliumnetworkpolicy.cilium.io',
+      ciliumegressgatewaypolicies: 'ciliumegressgatewaypolicy.cilium.io',
+      cephclusters: 'cephcluster.ceph.rook.io',
+      cephblockpools: 'cephblockpool.ceph.rook.io',
+      cephfilesystems: 'cephfilesystem.ceph.rook.io',
+      fcmingresses: 'fcmingress.fcm.lenslite.io',
+      gitrepositories: 'gitrepository.source.toolkit.fluxcd.io',
+      ocirepositories: 'ocirepository.source.toolkit.fluxcd.io',
+      helmrepositories: 'helmrepository.source.toolkit.fluxcd.io',
+      helmcharts: 'helmchart.source.toolkit.fluxcd.io',
+      kustomizations: 'kustomization.kustomize.toolkit.fluxcd.io',
+      helmreleases: 'helmrelease.helm.toolkit.fluxcd.io',
     })[kind] || kind;
   }
   function resourceTitle(kind) {
@@ -297,6 +364,31 @@
       pods: 'pod', deployments: 'deployment.apps', services: 'service', namespaces: 'namespace',
       events: 'event', nodes: 'node', pvcs: 'persistentvolumeclaim', pvs: 'persistentvolume',
       storageclasses: 'storageclass.storage.k8s.io',
+      serviceaccounts: 'serviceaccount', secrets: 'secret', configmaps: 'configmap',
+      clusterroles: 'clusterrole.rbac.authorization.k8s.io', roles: 'role.rbac.authorization.k8s.io',
+      clusterrolebindings: 'clusterrolebinding.rbac.authorization.k8s.io', rolebindings: 'rolebinding.rbac.authorization.k8s.io',
+      validatingwebhookconfigurations: 'validatingwebhookconfiguration.admissionregistration.k8s.io',
+      mutatingwebhookconfigurations: 'mutatingwebhookconfiguration.admissionregistration.k8s.io',
+      certificates: 'certificate.cert-manager.io',
+      certificaterequests: 'certificaterequest.cert-manager.io',
+      issuers: 'issuer.cert-manager.io',
+      clusterissuers: 'clusterissuer.cert-manager.io',
+      gatewayclasses: 'gatewayclass.gateway.networking.k8s.io',
+      gateways: 'gateway.gateway.networking.k8s.io',
+      httproutes: 'httproute.gateway.networking.k8s.io',
+      grpcroutes: 'grpcroute.gateway.networking.k8s.io',
+      ciliumnetworkpolicies: 'ciliumnetworkpolicy.cilium.io',
+      ciliumegressgatewaypolicies: 'ciliumegressgatewaypolicy.cilium.io',
+      cephclusters: 'cephcluster.ceph.rook.io',
+      cephblockpools: 'cephblockpool.ceph.rook.io',
+      cephfilesystems: 'cephfilesystem.ceph.rook.io',
+      fcmingresses: 'fcmingress.fcm.lenslite.io',
+      gitrepositories: 'gitrepository.source.toolkit.fluxcd.io',
+      ocirepositories: 'ocirepository.source.toolkit.fluxcd.io',
+      helmrepositories: 'helmrepository.source.toolkit.fluxcd.io',
+      helmcharts: 'helmchart.source.toolkit.fluxcd.io',
+      kustomizations: 'kustomization.kustomize.toolkit.fluxcd.io',
+      helmreleases: 'helmrelease.helm.toolkit.fluxcd.io',
     })[kind] || kind;
   }
   function resourceName(kind, item) {
@@ -426,6 +518,58 @@
             : (p.ready ? { running: { startedAt: toIso(p.startedAt || p.createdAt) } } : { waiting: { reason: reason || 'ContainerCreating' } }),
         }],
       },
+    };
+  }
+  function serviceAccountManifest(sa) {
+    return {
+      apiVersion: 'v1', kind: 'ServiceAccount',
+      metadata: { name: sa.name, namespace: sa.ns, uid: sa.id, creationTimestamp: toIso(sa.createdAt), labels: sa.labels || {}, annotations: sa.annotations || {} },
+      secrets: (sa.secrets || []).map(function (n) { return { name: n }; }),
+    };
+  }
+  function secretManifest(sec) {
+    return {
+      apiVersion: 'v1', kind: 'Secret',
+      metadata: { name: sec.name, namespace: sec.ns, uid: sec.id, creationTimestamp: toIso(sec.createdAt), labels: sec.labels || {}, annotations: sec.annotations || {} },
+      type: sec.type || 'Opaque',
+      data: sec.data || {},
+    };
+  }
+  function configMapManifest(cm) {
+    return {
+      apiVersion: 'v1', kind: 'ConfigMap',
+      metadata: { name: cm.name, namespace: cm.ns, uid: cm.id, creationTimestamp: toIso(cm.createdAt), labels: cm.labels || {}, annotations: cm.annotations || {} },
+      data: cm.data || {},
+    };
+  }
+  function clusterRoleManifest(cr) {
+    return {
+      apiVersion: 'rbac.authorization.k8s.io/v1', kind: 'ClusterRole',
+      metadata: { name: cr.name, uid: cr.id, creationTimestamp: toIso(cr.createdAt), labels: cr.labels || {} },
+      rules: cr.rules || [],
+    };
+  }
+  function roleManifest(role) {
+    return {
+      apiVersion: 'rbac.authorization.k8s.io/v1', kind: 'Role',
+      metadata: { name: role.name, namespace: role.ns, uid: role.id, creationTimestamp: toIso(role.createdAt), labels: role.labels || {} },
+      rules: role.rules || [],
+    };
+  }
+  function bindingManifest(b, cluster) {
+    return {
+      apiVersion: 'rbac.authorization.k8s.io/v1', kind: cluster ? 'ClusterRoleBinding' : 'RoleBinding',
+      metadata: cluster ? { name: b.name, uid: b.id, creationTimestamp: toIso(b.createdAt) } : { name: b.name, namespace: b.ns, uid: b.id, creationTimestamp: toIso(b.createdAt) },
+      roleRef: b.roleRef || {},
+      subjects: b.subjects || [],
+    };
+  }
+  function webhookManifest(w) {
+    return {
+      apiVersion: 'admissionregistration.k8s.io/v1',
+      kind: w.kind === 'mutating' ? 'MutatingWebhookConfiguration' : 'ValidatingWebhookConfiguration',
+      metadata: { name: w.name, uid: w.id, creationTimestamp: toIso(w.createdAt) },
+      webhooks: w.webhooks || [],
     };
   }
   function pvcManifest(v) {
@@ -637,13 +781,15 @@
   P.printHelp = function (topic) {
     if (topic === 'kubectl' || topic === 'k') { this.kubeHelp(); return 0; }
     var L = [
-      C.bold + C.cyan + 'LensLite terminal' + C.reset + ' — a kubectl + Node.js shell bound to this cluster',
+      C.bold + C.cyan + 'Vision terminal' + C.reset + ' — a kubectl + Node.js shell bound to this cluster',
       '',
       C.bold + 'Cluster' + C.reset,
-      '  kubectl get pods|deployments|services|namespaces|events|nodes|all   [-n NS] [-A] [-o wide|json|yaml|name]',
+      '  kubectl get pods|deployments|services|namespaces|events|nodes|sa|secret|cm|roles|rolebindings|webhooks|all   [-n NS] [-A] [-o wide|json|yaml|name]',
       '  kubectl describe pod|deployment|service|node|pvc|storageclass <name>',
       '  kubectl logs <pod|deployment/NAME> [-f] [--tail=N]',
       '  kubectl scale deployment/<name> --replicas=N',
+      '  kubectl create serviceaccount <name>  ·  kubectl create secret generic <name> --from-literal=k=v  ·  kubectl create configmap <name> --from-literal=k=v',
+      '  kubectl create role|clusterrole <name> --verb=get,list --resource=pods  ·  kubectl create rolebinding <name> --clusterrole=view --serviceaccount=<ns>:<sa>',
       '  kubectl apply -f manifests/greeter.yaml',
       '  kubectl create deployment <name> --image=lens/hello-node:latest [--replicas=N] [--port=N]',
       '  kubectl expose deployment <name> [--name=svc] [--port=80] [--target-port=3000]',
@@ -770,7 +916,7 @@
 
   P.cmdWhich = function (args) {
     if (!args.length) { this.error('which: missing command'); return 1; }
-    var map = { kubectl: '/usr/local/bin/kubectl (LensLite built-in)', k: 'alias for kubectl', node: '/usr/local/bin/node (browser JS runtime)', ls: '/bin/ls (lenssh built-in)', cat: '/bin/cat (lenssh built-in)', help: 'lenssh built-in', npm: '/usr/local/bin/npm (not installed)', clear: 'lenssh built-in' };
+    var map = { kubectl: '/usr/local/bin/kubectl (Vision built-in)', k: 'alias for kubectl', node: '/usr/local/bin/node (browser JS runtime)', ls: '/bin/ls (lenssh built-in)', cat: '/bin/cat (lenssh built-in)', help: 'lenssh built-in', npm: '/usr/local/bin/npm (not installed)', clear: 'lenssh built-in' };
     var code = 0;
     for (var i = 0; i < args.length; i++) {
       if (map[args[i]]) this.line(map[args[i]]);
@@ -814,7 +960,7 @@
         case 'cluster-info': return await this.kubeClusterInfo(rest);
         case 'version': return await this.kubeVersion(rest);
         case 'api-resources': return await this.kubeApiResources(rest);
-        case 'api-versions': this.line('apps/v1\nv1\nstorage.k8s.io/v1'); return 0;
+        case 'api-versions': this.line('admissionregistration.k8s.io/v1\napps/v1\ncert-manager.io/v1\nceph.rook.io/v1\ncilium.io/v2\nfcm.lenslite.io/v1\ngateway.networking.k8s.io/v1\nhelm.toolkit.fluxcd.io/v2\nkustomize.toolkit.fluxcd.io/v1\nrbac.authorization.k8s.io/v1\nsource.toolkit.fluxcd.io/v1\nstorage.k8s.io/v1\nv1'); return 0;
         case 'help': {
           var what = (rest.filter(function (a) { return a.charAt(0) !== '-'; })[0] || '').toLowerCase();
           if (what) this.kubeCmdHelp(what); else this.kubeHelp();
@@ -840,6 +986,16 @@
     st.images = st.images || []; st.files = st.files || [];
     st.nodes = st.nodes || [];
     st.pvcs = st.pvcs || []; st.pvs = st.pvs || []; st.storageClasses = st.storageClasses || [];
+    st.certificates = st.certificates || []; st.certificateRequests = st.certificateRequests || [];
+    st.issuers = st.issuers || []; st.clusterIssuers = st.clusterIssuers || [];
+    st.gatewayClasses = st.gatewayClasses || []; st.gateways = st.gateways || [];
+    st.httpRoutes = st.httpRoutes || []; st.grpcRoutes = st.grpcRoutes || [];
+    st.ciliumNetworkPolicies = st.ciliumNetworkPolicies || []; st.ciliumEgressGatewayPolicies = st.ciliumEgressGatewayPolicies || [];
+    st.cephClusters = st.cephClusters || []; st.cephBlockPools = st.cephBlockPools || []; st.cephFilesystems = st.cephFilesystems || [];
+    st.fcmIngresses = st.fcmIngresses || [];
+    st.gitRepositories = st.gitRepositories || []; st.ociRepositories = st.ociRepositories || [];
+    st.helmRepositories = st.helmRepositories || []; st.helmCharts = st.helmCharts || [];
+    st.kustomizations = st.kustomizations || []; st.helmReleases = st.helmReleases || [];
     return st;
   };
   P.nodeList = function (st) {
@@ -874,9 +1030,38 @@
     else if (kind === 'pvcs') items = st.pvcs.filter(inNs).slice();
     else if (kind === 'pvs') items = st.pvs.slice();
     else if (kind === 'storageclasses') items = st.storageClasses.slice();
+    else if (kind === 'serviceaccounts') items = (st.serviceAccounts || []).filter(inNs).slice();
+    else if (kind === 'secrets') items = (st.secrets || []).filter(inNs).slice();
+    else if (kind === 'configmaps') items = (st.configMaps || []).filter(inNs).slice();
+    else if (kind === 'clusterroles') items = (st.clusterRoles || []).slice();
+    else if (kind === 'roles') items = (st.roles || []).filter(inNs).slice();
+    else if (kind === 'clusterrolebindings') items = (st.clusterRoleBindings || []).slice();
+    else if (kind === 'rolebindings') items = (st.roleBindings || []).filter(inNs).slice();
+    else if (kind === 'validatingwebhookconfigurations') items = (st.validatingWebhooks || []).slice();
+    else if (kind === 'mutatingwebhookconfigurations') items = (st.mutatingWebhooks || []).slice();
+    else if (kind === 'certificates') items = (st.certificates || []).filter(inNs).slice();
+    else if (kind === 'certificaterequests') items = (st.certificateRequests || []).filter(inNs).slice();
+    else if (kind === 'issuers') items = (st.issuers || []).filter(inNs).slice();
+    else if (kind === 'clusterissuers') items = (st.clusterIssuers || []).slice();
+    else if (kind === 'gatewayclasses') items = (st.gatewayClasses || []).slice();
+    else if (kind === 'gateways') items = (st.gateways || []).filter(inNs).slice();
+    else if (kind === 'httproutes') items = (st.httpRoutes || []).filter(inNs).slice();
+    else if (kind === 'grpcroutes') items = (st.grpcRoutes || []).filter(inNs).slice();
+    else if (kind === 'ciliumnetworkpolicies') items = (st.ciliumNetworkPolicies || []).filter(inNs).slice();
+    else if (kind === 'ciliumegressgatewaypolicies') items = (st.ciliumEgressGatewayPolicies || []).slice();
+    else if (kind === 'cephclusters') items = (st.cephClusters || []).filter(inNs).slice();
+    else if (kind === 'cephblockpools') items = (st.cephBlockPools || []).filter(inNs).slice();
+    else if (kind === 'cephfilesystems') items = (st.cephFilesystems || []).filter(inNs).slice();
+    else if (kind === 'fcmingresses') items = (st.fcmIngresses || []).filter(inNs).slice();
+    else if (kind === 'gitrepositories') items = (st.gitRepositories || []).filter(inNs).slice();
+    else if (kind === 'ocirepositories') items = (st.ociRepositories || []).filter(inNs).slice();
+    else if (kind === 'helmrepositories') items = (st.helmRepositories || []).filter(inNs).slice();
+    else if (kind === 'helmcharts') items = (st.helmCharts || []).filter(inNs).slice();
+    else if (kind === 'kustomizations') items = (st.kustomizations || []).filter(inNs).slice();
+    else if (kind === 'helmreleases') items = (st.helmReleases || []).filter(inNs).slice();
     if (kind === 'events') items.sort(function (a, b) { return (b.ts || 0) - (a.ts || 0); });
     else if (kind === 'namespaces') { var order = st.namespaces; items.sort(function (a, b) { return order.indexOf(a.name) - order.indexOf(b.name); }); }
-    else if (kind === 'pvs' || kind === 'storageclasses') items.sort(function (a, b) { return String(a.name || '').localeCompare(String(b.name || '')); });
+    else if (kind === 'pvs' || kind === 'storageclasses' || kind === 'clusterroles' || kind === 'clusterrolebindings' || kind === 'validatingwebhookconfigurations' || kind === 'mutatingwebhookconfigurations' || kind === 'clusterissuers') items.sort(function (a, b) { return String(a.name || '').localeCompare(String(b.name || '')); });
     else items.sort(function (a, b) { return String(a.name || '').localeCompare(String(b.name || '')); });
     if (nameFilter) items = items.filter(function (x) { return x.name === nameFilter; });
     return items;
@@ -900,6 +1085,36 @@
     if (kind === 'pvcs') return pvcManifest(item);
     if (kind === 'pvs') return pvManifest(item);
     if (kind === 'storageclasses') return storageClassManifest(item);
+    if (kind === 'serviceaccounts') return serviceAccountManifest(item);
+    if (kind === 'secrets') return secretManifest(item);
+    if (kind === 'configmaps') return configMapManifest(item);
+    if (kind === 'clusterroles') return clusterRoleManifest(item);
+    if (kind === 'roles') return roleManifest(item);
+    if (kind === 'clusterrolebindings') return bindingManifest(item, true);
+    if (kind === 'rolebindings') return bindingManifest(item, false);
+    if (kind === 'validatingwebhookconfigurations' || kind === 'mutatingwebhookconfigurations') return webhookManifest(item);
+    if (kind === 'certificates') return { apiVersion: 'cert-manager.io/v1', kind: 'Certificate', metadata: { name: item.name, namespace: item.ns, uid: item.id, creationTimestamp: item.createdAt ? toIso(item.createdAt) : undefined, generation: item.generation || 1 }, spec: item.spec || {}, status: item.status || {} };
+    if (kind === 'certificaterequests') return { apiVersion: 'cert-manager.io/v1', kind: 'CertificateRequest', metadata: { name: item.name, namespace: item.ns, uid: item.id, creationTimestamp: item.createdAt ? toIso(item.createdAt) : undefined, generation: item.generation || 1 }, spec: item.spec || {}, status: item.status || {} };
+    if (kind === 'issuers') return { apiVersion: 'cert-manager.io/v1', kind: 'Issuer', metadata: { name: item.name, namespace: item.ns, uid: item.id, creationTimestamp: item.createdAt ? toIso(item.createdAt) : undefined }, spec: item.spec || {}, status: item.status || {} };
+    if (kind === 'clusterissuers') return { apiVersion: 'cert-manager.io/v1', kind: 'ClusterIssuer', metadata: { name: item.name, uid: item.id, creationTimestamp: item.createdAt ? toIso(item.createdAt) : undefined }, spec: item.spec || {}, status: item.status || {} };
+    var gm = { name: item.name, uid: item.id, creationTimestamp: item.createdAt ? toIso(item.createdAt) : undefined };
+    if (kind !== 'gatewayclasses' && kind !== 'ciliumegressgatewaypolicies') gm.namespace = item.ns || 'default';
+    if (kind === 'gatewayclasses') return { apiVersion: 'gateway.networking.k8s.io/v1', kind: 'GatewayClass', metadata: gm, spec: { controllerName: item.controllerName || 'io.cilium/gateway-controller' }, status: item.status || {} };
+    if (kind === 'gateways') return { apiVersion: 'gateway.networking.k8s.io/v1', kind: 'Gateway', metadata: gm, spec: { gatewayClassName: item.gatewayClassName || 'cilium', listeners: item.listeners || [] }, status: item.status || {} };
+    if (kind === 'httproutes') return { apiVersion: 'gateway.networking.k8s.io/v1', kind: 'HTTPRoute', metadata: gm, spec: { parentRefs: item.parentRefs || [], hostnames: item.hostnames || [], rules: item.rules || [] }, status: item.status || {} };
+    if (kind === 'grpcroutes') return { apiVersion: 'gateway.networking.k8s.io/v1', kind: 'GRPCRoute', metadata: gm, spec: { parentRefs: item.parentRefs || [], hostnames: item.hostnames || [], rules: item.rules || [] }, status: item.status || {} };
+    if (kind === 'ciliumnetworkpolicies') return { apiVersion: 'cilium.io/v2', kind: 'CiliumNetworkPolicy', metadata: gm, spec: item.spec || {}, status: item.status || {} };
+    if (kind === 'ciliumegressgatewaypolicies') return { apiVersion: 'cilium.io/v2', kind: 'CiliumEgressGatewayPolicy', metadata: gm, spec: item.spec || {}, status: item.status || {} };
+    if (kind === 'cephclusters') return { apiVersion: 'ceph.rook.io/v1', kind: 'CephCluster', metadata: gm, spec: item.spec || {}, status: item.status || {} };
+    if (kind === 'cephblockpools') return { apiVersion: 'ceph.rook.io/v1', kind: 'CephBlockPool', metadata: gm, spec: item.spec || {}, status: item.status || {} };
+    if (kind === 'cephfilesystems') return { apiVersion: 'ceph.rook.io/v1', kind: 'CephFilesystem', metadata: gm, spec: item.spec || {}, status: item.status || {} };
+    if (kind === 'fcmingresses') return { apiVersion: 'fcm.lenslite.io/v1', kind: 'FcmIngress', metadata: gm, spec: item.spec || {}, status: item.status || {} };
+    if (kind === 'gitrepositories') return { apiVersion: 'source.toolkit.fluxcd.io/v1', kind: 'GitRepository', metadata: gm, spec: item.spec || {}, status: item.status || {} };
+    if (kind === 'ocirepositories') return { apiVersion: 'source.toolkit.fluxcd.io/v1', kind: 'OCIRepository', metadata: gm, spec: item.spec || {}, status: item.status || {} };
+    if (kind === 'helmrepositories') return { apiVersion: 'source.toolkit.fluxcd.io/v1', kind: 'HelmRepository', metadata: gm, spec: item.spec || {}, status: item.status || {} };
+    if (kind === 'helmcharts') return { apiVersion: 'source.toolkit.fluxcd.io/v1', kind: 'HelmChart', metadata: gm, spec: item.spec || {}, status: item.status || {} };
+    if (kind === 'kustomizations') return { apiVersion: 'kustomize.toolkit.fluxcd.io/v1', kind: 'Kustomization', metadata: gm, spec: item.spec || {}, status: item.status || {} };
+    if (kind === 'helmreleases') return { apiVersion: 'helm.toolkit.fluxcd.io/v2', kind: 'HelmRelease', metadata: gm, spec: item.spec || {}, status: item.status || {} };
     return item;
   };
 
@@ -914,6 +1129,10 @@
       else if (kind === 'pvs') payload = { apiVersion: 'v1', kind: 'List', items: objects, metadata: { resourceVersion: '' } };
       else if (kind === 'storageclasses') payload = { apiVersion: 'storage.k8s.io/v1', kind: 'StorageClassList', items: objects, metadata: { resourceVersion: '' } };
       else if (kind === 'deployments') payload = { apiVersion: 'apps/v1', kind: 'DeploymentList', items: objects, metadata: { resourceVersion: '' } };
+      else if (kind === 'clusterroles' || kind === 'roles' || kind === 'clusterrolebindings' || kind === 'rolebindings') payload = { apiVersion: 'rbac.authorization.k8s.io/v1', kind: ({ clusterroles: 'ClusterRoleList', roles: 'RoleList', clusterrolebindings: 'ClusterRoleBindingList', rolebindings: 'RoleBindingList' })[kind], items: objects, metadata: { resourceVersion: '' } };
+      else if (kind === 'validatingwebhookconfigurations' || kind === 'mutatingwebhookconfigurations') payload = { apiVersion: 'admissionregistration.k8s.io/v1', kind: kind === 'validatingwebhookconfigurations' ? 'ValidatingWebhookConfigurationList' : 'MutatingWebhookConfigurationList', items: objects, metadata: { resourceVersion: '' } };
+      else if (kind === 'certificates' || kind === 'certificaterequests' || kind === 'issuers' || kind === 'clusterissuers') payload = { apiVersion: 'cert-manager.io/v1', kind: ({ certificates: 'CertificateList', certificaterequests: 'CertificateRequestList', issuers: 'IssuerList', clusterissuers: 'ClusterIssuerList' })[kind], items: objects, metadata: { resourceVersion: '' } };
+      else if (kind === 'serviceaccounts' || kind === 'secrets' || kind === 'configmaps' || kind === 'namespaces') payload = { apiVersion: 'v1', kind: ({ serviceaccounts: 'ServiceAccountList', secrets: 'SecretList', configmaps: 'ConfigMapList', namespaces: 'NamespaceList' })[kind], items: objects, metadata: { resourceVersion: '' } };
       else payload = { apiVersion: 'v1', kind: 'List', items: objects, metadata: { resourceVersion: '' } };
       return fmt === 'json' ? JSON.stringify(payload, null, 4) + '\n' : yamlDump(payload);
     }
@@ -1006,6 +1225,152 @@
         return base;
       }));
     }
+    if (kind === 'serviceaccounts') {
+      var hsa = (all ? ['NAMESPACE'] : []).concat(['NAME', 'SECRETS', 'AGE']);
+      return tbl(hsa, items.map(function (sa) {
+        var base = [sa.name, String((sa.secrets || []).length), age(sa.createdAt, nowMs)];
+        return all ? [sa.ns].concat(base) : base;
+      }));
+    }
+    if (kind === 'secrets') {
+      var hsec = (all ? ['NAMESPACE'] : []).concat(['NAME', 'TYPE', 'DATA', 'AGE']);
+      return tbl(hsec, items.map(function (sec) {
+        var base = [sec.name, sec.type || 'Opaque', String(Object.keys(sec.data || {}).length), age(sec.createdAt, nowMs)];
+        return all ? [sec.ns].concat(base) : base;
+      }));
+    }
+    if (kind === 'configmaps') {
+      var hcm = (all ? ['NAMESPACE'] : []).concat(['NAME', 'DATA', 'AGE']);
+      return tbl(hcm, items.map(function (cm) {
+        var base = [cm.name, String(Object.keys(cm.data || {}).length), age(cm.createdAt, nowMs)];
+        return all ? [cm.ns].concat(base) : base;
+      }));
+    }
+    if (kind === 'clusterroles' || kind === 'roles') {
+      var hcr = (kind === 'roles' && all ? ['NAMESPACE'] : []).concat(['NAME', 'CREATED AT'], showLabels ? ['LABELS'] : []);
+      return tbl(hcr, items.map(function (cr) {
+        var base = [cr.name, cr.createdAt ? fullTime(cr.createdAt) : '<unknown>'];
+        if (showLabels) base.push(Object.keys(cr.labels || {}).map(function (k) { return k + '=' + cr.labels[k]; }).join(','));
+        return kind === 'roles' && all ? [cr.ns].concat(base) : base;
+      }));
+    }
+    if (kind === 'clusterrolebindings' || kind === 'rolebindings') {
+      var isRole = kind === 'rolebindings';
+      var hb = (isRole && all ? ['NAMESPACE'] : []).concat(['NAME', 'ROLE', 'AGE', 'USERS', 'GROUPS', 'SERVICEACCOUNTS'], showLabels ? ['LABELS'] : []);
+      return tbl(hb, items.map(function (b) {
+        var ref = b.roleRef || {};
+        var roleStr = (ref.kind || 'ClusterRole') + '/' + (ref.name || '');
+        var subs = b.subjects || [];
+        var users = subs.filter(function (x) { return x.kind === 'User'; }).map(function (x) { return x.name; });
+        var groups = subs.filter(function (x) { return x.kind === 'Group'; }).map(function (x) { return x.name; });
+        var sas = subs.filter(function (x) { return x.kind === 'ServiceAccount'; }).map(function (x) { return (x.namespace || 'default') + '/' + x.name; });
+        var base = [b.name, roleStr, age(b.createdAt, nowMs), users.join(',') || '<none>', groups.join(',') || '<none>', sas.join(',') || '<none>'];
+        if (showLabels) base.push('');
+        return isRole && all ? [b.ns].concat(base) : base;
+      }));
+    }
+    if (kind === 'validatingwebhookconfigurations' || kind === 'mutatingwebhookconfigurations') {
+      var hw = ['NAME', 'WEBHOOKS', 'AGE'];
+      return tbl(hw, items.map(function (w) {
+        return [w.name, String((w.webhooks || []).length), age(w.createdAt, nowMs)];
+      }));
+    }
+    if (kind === 'certificates') {
+      var hcert = (all ? ['NAMESPACE'] : []).concat(['NAME', 'READY', 'SECRET', 'ISSUER', 'KIND', 'AGE']);
+      return tbl(hcert, items.map(function (cert) {
+        var conds = (cert.status && cert.status.conditions) || [];
+        var ready = conds.filter(function (c) { return c.type === 'Ready'; })[0];
+        var ref = (cert.spec && cert.spec.issuerRef) || {};
+        var base = [cert.name, { t: ready ? ready.status : 'Unknown', c: ready && ready.status === 'True' ? C.green : C.red }, (cert.spec && cert.spec.secretName) || '', ref.name || '', ref.kind || 'Issuer', age(cert.createdAt, nowMs)];
+        return all ? [cert.ns || 'default'].concat(base) : base;
+      }));
+    }
+    if (kind === 'certificaterequests') {
+      var hcr2 = (all ? ['NAMESPACE'] : []).concat(['NAME', 'APPROVED', 'DENIED', 'READY', 'AGE']);
+      var condStatus = function (req, type) {
+        var conds = (req.status && req.status.conditions) || [];
+        var c = conds.filter(function (x) { return x.type === type; })[0];
+        return c ? c.status : 'False';
+      };
+      return tbl(hcr2, items.map(function (req) {
+        var base = [req.name, condStatus(req, 'Approved'), condStatus(req, 'Denied'), condStatus(req, 'Ready'), age(req.createdAt, nowMs)];
+        return all ? [req.ns || 'default'].concat(base) : base;
+      }));
+    }
+    if (kind === 'issuers' || kind === 'clusterissuers') {
+      var hiss = (kind === 'issuers' && all ? ['NAMESPACE'] : []).concat(['NAME', 'READY', 'AGE']);
+      return tbl(hiss, items.map(function (iss) {
+        var conds = (iss.status && iss.status.conditions) || [];
+        var ready = conds.filter(function (c) { return c.type === 'Ready'; })[0];
+        var base = [iss.name, { t: ready ? ready.status : 'Unknown', c: ready && ready.status === 'True' ? C.green : C.red }, age(iss.createdAt, nowMs)];
+        return kind === 'issuers' && all ? [iss.ns || 'default'].concat(base) : base;
+      }));
+    }
+    if (kind === 'gatewayclasses') return tbl(['NAME', 'CONTROLLER', 'ACCEPTED', 'AGE'], items.map(function (c) {
+      var a = ((c.status && c.status.conditions) || []).filter(function (x) { return x.type === 'Accepted'; })[0];
+      return [c.name, c.controllerName || 'io.cilium/gateway-controller', a ? a.status : 'Unknown', age(c.createdAt, nowMs)];
+    }));
+    if (kind === 'gateways') {
+      var hgw = (all ? ['NAMESPACE'] : []).concat(['NAME', 'CLASS', 'ADDRESS', 'PROGRAMMED', 'AGE']);
+      return tbl(hgw, items.map(function (g) {
+        var pr = ((g.status && g.status.conditions) || []).filter(function (x) { return x.type === 'Programmed'; })[0];
+        var base = [g.name, g.gatewayClassName || 'cilium', ((g.addresses || []).map(function (a) { return a.value; })[0]) || '<pending>', pr ? pr.status : 'Unknown', age(g.createdAt, nowMs)];
+        return all ? [g.ns || 'default'].concat(base) : base;
+      }));
+    }
+    if (kind === 'httproutes' || kind === 'grpcroutes') {
+      var hr = (all ? ['NAMESPACE'] : []).concat(['NAME', 'HOSTNAMES', 'GATEWAYS', 'AGE']);
+      return tbl(hr, items.map(function (r) {
+        var base = [r.name, (r.hostnames || []).join(',') || '*', (r.parentRefs || []).map(function (p) { return p.name; }).join(','), age(r.createdAt, nowMs)];
+        return all ? [r.ns || 'default'].concat(base) : base;
+      }));
+    }
+    if (kind === 'ciliumnetworkpolicies') {
+      var hcnp = (all ? ['NAMESPACE'] : []).concat(['NAME', 'INGRESS', 'EGRESS', 'AGE']);
+      return tbl(hcnp, items.map(function (p) { var base = [p.name, String(((p.spec && p.spec.ingress) || []).length), String(((p.spec && p.spec.egress) || []).length), age(p.createdAt, nowMs)]; return all ? [p.ns || 'default'].concat(base) : base; }));
+    }
+    if (kind === 'ciliumegressgatewaypolicies') return tbl(['NAME', 'EGRESS IP', 'DESTINATION CIDRS', 'AGE'], items.map(function (p) { return [p.name, (p.spec && p.spec.egressGateway && p.spec.egressGateway.egressIP) || '', ((p.spec && p.spec.destinationCIDRs) || []).join(','), age(p.createdAt, nowMs)]; }));
+    if (kind === 'cephclusters') {
+      var hcc = (all ? ['NAMESPACE'] : []).concat(['NAME', 'PHASE', 'HEALTH', 'AGE']);
+      return tbl(hcc, items.map(function (c) { var base = [c.name, (c.status && c.status.phase) || 'Unknown', (c.status && c.status.ceph && c.status.ceph.health) || 'UNKNOWN', age(c.createdAt, nowMs)]; return all ? [c.ns || 'default'].concat(base) : base; }));
+    }
+    if (kind === 'cephblockpools' || kind === 'cephfilesystems') {
+      var hcp = (all ? ['NAMESPACE'] : []).concat(['NAME', 'PHASE', 'AGE']);
+      return tbl(hcp, items.map(function (c) { var base = [c.name, (c.status && c.status.phase) || 'Unknown', age(c.createdAt, nowMs)]; return all ? [c.ns || 'default'].concat(base) : base; }));
+    }
+    if (kind === 'fcmingresses') {
+      var hfi = (all ? ['NAMESPACE'] : []).concat(['NAME', 'PROJECT', 'GATEWAY', 'READY', 'INGESTED', 'AGE']);
+      return tbl(hfi, items.map(function (i) {
+        var pr = ((i.status && i.status.conditions) || []).filter(function (c) { return c.type === 'Programmed'; })[0];
+        var base = [i.name, (i.spec && i.spec.projectId) || '', (((i.spec && i.spec.gatewayRef) || {}).namespace || i.ns || 'default') + '/' + (((i.spec && i.spec.gatewayRef) || {}).name || ''), pr ? pr.status : 'Unknown', String((i.status && i.status.ingested) || 0), age(i.createdAt, nowMs)];
+        return all ? [i.ns || 'default'].concat(base) : base;
+      }));
+    }
+    if (kind === 'gitrepositories' || kind === 'ocirepositories' || kind === 'helmrepositories' || kind === 'helmcharts') {
+      var hfl = (all ? ['NAMESPACE'] : []).concat(['NAME', 'REVISION', 'READY', 'AGE']);
+      return tbl(hfl, items.map(function (i) {
+        var rc = ((i.status && i.status.conditions) || []).filter(function (c) { return c.type === 'Ready'; })[0];
+        var base = [i.name, (i.status && i.status.artifact && i.status.artifact.revision) || 'Unknown', rc ? rc.status : 'Unknown', age(i.createdAt, nowMs)];
+        return all ? [i.ns || 'default'].concat(base) : base;
+      }));
+    }
+    if (kind === 'kustomizations') {
+      var hks = (all ? ['NAMESPACE'] : []).concat(['NAME', 'PATH', 'REVISION', 'READY', 'AGE']);
+      return tbl(hks, items.map(function (i) {
+        var rc = ((i.status && i.status.conditions) || []).filter(function (c) { return c.type === 'Ready'; })[0];
+        var base = [i.name, (i.spec && i.spec.path) || './', (i.status && i.status.lastAppliedRevision) || '', rc ? rc.status : 'Unknown', age(i.createdAt, nowMs)];
+        return all ? [i.ns || 'default'].concat(base) : base;
+      }));
+    }
+    if (kind === 'helmreleases') {
+      var hhr = (all ? ['NAMESPACE'] : []).concat(['NAME', 'RELEASE', 'CHART', 'READY', 'AGE']);
+      return tbl(hhr, items.map(function (i) {
+        var rc = ((i.status && i.status.conditions) || []).filter(function (c) { return c.type === 'Ready'; })[0];
+        var chart = (i.status && i.status.lastRelease && i.status.lastRelease.chart) || (i.spec && i.spec.chart && i.spec.chart.spec && i.spec.chart.spec.chart) || (i.spec && i.spec.chartRef && i.spec.chartRef.name) || '';
+        var base = [i.name, (i.status && i.status.releaseName) || (i.spec && i.spec.releaseName) || i.name, chart, rc ? rc.status : 'Unknown', age(i.createdAt, nowMs)];
+        return all ? [i.ns || 'default'].concat(base) : base;
+      }));
+    }
     return '';
   };
 
@@ -1022,24 +1387,48 @@
     var out = f.output ? String(f.output) : '';
     var fmt = out === 'wide' ? 'wide' : (out === 'json' || out === 'yaml' || out === 'name' ? out : '');
     if (out && !fmt) throw new KErr('error: unable to match a printer suitable for the output format "' + out + '", allowed formats are: json,name,wide,yaml');
-    var lower = typeTok.toLowerCase();
-    var kind = lower === 'all' ? 'all' : kindOf(typeTok);
-    if (!kind) throw new KErr('error: the server doesn\'t have a resource type "' + typeTok + '"');
+    var kindTokens = String(typeTok).split(',').filter(function (x) { return x.length; });
+    var kinds = kindTokens.map(function (tok) {
+      var lower = tok.toLowerCase();
+      var k = lower === 'all' ? 'all' : kindOf(tok);
+      if (!k) throw new KErr('error: the server doesn\'t have a resource type "' + tok + '"');
+      return k;
+    });
+    if (!kinds.length) throw new KErr('error: You must specify the type of resource to get. See \'kubectl get --help\'.');
+    var kind = kinds[0];
     var render = async function () {
       var info = await this.nsInfo(f);
-      var ctx = { st: info.st, ns: info.ns, all: info.all, fmt: fmt, nowMs: Date.now(), noHeaders: !!f['no-headers'], single: !!nameFilter };
-      if (kind === 'all') {
-        var chunks = [];
-        ['pods', 'services', 'deployments'].forEach(function (k) {
-          var its = this.collect(k, ctx, null);
-          if (its.length) chunks.push(this.formatGet(k, its, ctx).replace(/\n+$/, ''));
-        }, this);
-        if (!chunks.length) return info.all ? 'No resources found\n' : 'No resources found in ' + info.ns + ' namespace.\n';
-        return chunks.join('\n\n') + '\n';
+      var ctx = { st: info.st, ns: info.ns, all: info.all, fmt: fmt, nowMs: Date.now(), noHeaders: !!f['no-headers'], single: !!nameFilter, showLabels: !!f['show-labels'] };
+      var renderOne = function (k) {
+        if (k === 'all') {
+          var chunks = [];
+          ['pods', 'services', 'deployments'].forEach(function (kk) {
+            var its = this.collect(kk, ctx, null);
+            if (its.length) chunks.push(this.formatGet(kk, its, ctx).replace(/\n+$/, ''));
+          }, this);
+          return chunks.length ? chunks.join('\n\n') + '\n' : '';
+        }
+        var items = this.collect(k, ctx, nameFilter);
+        if (nameFilter && !items.length) {
+          if (kinds.length > 1) return '';
+          throw new KErr('Error from server (NotFound): ' + pluralName(k) + ' "' + nameFilter + '" not found');
+        }
+        return this.formatGet(k, items, ctx);
+      }.bind(this);
+      if (kinds.length === 1) {
+        var one = renderOne(kind);
+        if (one) return one;
+        if (kind === 'all') return info.all ? 'No resources found\n' : 'No resources found in ' + info.ns + ' namespace.\n';
+        return one;
       }
-      var items = this.collect(kind, ctx, nameFilter);
-      if (nameFilter && !items.length) throw new KErr('Error from server (NotFound): ' + pluralName(kind) + ' "' + nameFilter + '" not found');
-      return this.formatGet(kind, items, ctx);
+      var parts = [];
+      kinds.forEach(function (k) {
+        var text = renderOne(k);
+        if (text && !/^No resources found/.test(text)) parts.push(text.replace(/\n+$/, ''));
+      });
+      if (!parts.length) return info.all ? 'No resources found\n' : 'No resources found in ' + info.ns + ' namespace.\n';
+      if (fmt === 'json' || fmt === 'yaml' || fmt === 'name') return parts.join('\n') + '\n';
+      return parts.join('\n\n') + '\n';
     }.bind(this);
     if (f.watch && fmt !== 'json' && fmt !== 'yaml' && fmt !== 'name') {
       var first = true;
@@ -1262,6 +1651,118 @@
       kv('Message', it.msg || '');
       return L.join('\n');
     }
+    if (kind === 'serviceaccounts') {
+      kv('Name', it.name);
+      kv('Namespace', it.ns);
+      kv('Labels', '<none>');
+      kv('Annotations', '<none>');
+      L.push('Image pull secrets:  <none>');
+      L.push('Mountable secrets:   ' + ((it.secrets || []).join(', ') || '<none>'));
+      L.push('Tokens:              ' + ((it.secrets || []).join(', ') || '<none>'));
+      return L.join('\n');
+    }
+    if (kind === 'secrets') {
+      kv('Name', it.name);
+      kv('Namespace', it.ns);
+      kv('Labels', '<none>');
+      kv('Annotations', Object.keys(it.annotations || {}).map(function (k) { return k + '=' + it.annotations[k]; }).join(',') || '<none>');
+      kv('Type', it.type || 'Opaque');
+      var dataKeys = Object.keys(it.data || {});
+      L.push('Data');
+      L.push('====');
+      if (!dataKeys.length) L.push('<none>');
+      dataKeys.forEach(function (k) { L.push(k + ':  ' + String(it.data[k] || '').length + ' bytes'); });
+      return L.join('\n');
+    }
+    if (kind === 'configmaps') {
+      kv('Name', it.name);
+      kv('Namespace', it.ns);
+      kv('Labels', '<none>');
+      kv('Annotations', '<none>');
+      var cmKeys = Object.keys(it.data || {});
+      L.push('Data');
+      L.push('====');
+      if (!cmKeys.length) L.push('<none>');
+      cmKeys.forEach(function (k) { L.push(k + ':  ' + String(it.data[k]).slice(0, 200)); });
+      return L.join('\n');
+    }
+    if (kind === 'clusterroles' || kind === 'roles') {
+      kv('Name', it.name);
+      if (kind === 'roles') kv('Namespace', it.ns);
+      kv('Labels', Object.keys(it.labels || {}).map(function (k) { return k + '=' + it.labels[k]; }).join(',') || '<none>');
+      kv('Annotations', '<none>');
+      L.push('PolicyRule:');
+      (it.rules || []).forEach(function (r) {
+        L.push('  Resources  Non-Resource URLs  Resource Names  Verbs');
+        L.push('  ' + ((r.resources || ['*']).join(',')) + '  ' + ((r.nonResourceURLs || []).join(',')) + '  ' + ((r.resourceNames || []).join(',')) + '  [' + ((r.verbs || []).join(' ')) + ']');
+      });
+      if (!(it.rules || []).length) L.push('  <none>');
+      return L.join('\n');
+    }
+    if (kind === 'clusterrolebindings' || kind === 'rolebindings') {
+      kv('Name', it.name);
+      if (kind === 'rolebindings') kv('Namespace', it.ns);
+      kv('Labels', '<none>');
+      kv('Annotations', '<none>');
+      var rr = it.roleRef || {};
+      kv('Role', (rr.kind || 'ClusterRole') + '/' + (rr.name || ''));
+      L.push('Subjects:');
+      (it.subjects || []).forEach(function (su) {
+        L.push('  ' + (su.kind || 'ServiceAccount'));
+        L.push('    Name:       ' + (su.name || ''));
+        if (su.namespace) L.push('    Namespace:  ' + su.namespace);
+      });
+      if (!(it.subjects || []).length) L.push('  <none>');
+      return L.join('\n');
+    }
+    if (kind === 'validatingwebhookconfigurations' || kind === 'mutatingwebhookconfigurations') {
+      kv('Name', it.name);
+      kv('Labels', '<none>');
+      kv('Annotations', '<none>');
+      L.push('Webhooks:');
+      (it.webhooks || []).forEach(function (w, i) {
+        var cc = w.clientConfig || {};
+        L.push('  ' + (i + 1) + '.');
+        L.push('    Name:                    ' + (w.name || ''));
+        L.push('    Client Config:           ' + (cc.url || (cc.service ? 'service/' + cc.service.namespace + '/' + cc.service.name : '<none>')));
+        L.push('    Failure Policy:          ' + (w.failurePolicy || 'Fail'));
+        L.push('    Side Effects:            ' + (w.sideEffects || 'None'));
+        L.push('    Admission Review Versions: ' + JSON.stringify(w.admissionReviewVersions || ['v1']));
+        L.push('    Rules:');
+        (w.rules || []).forEach(function (r) {
+          L.push('      Resources:  ' + ((r.resources || ['*']).join(',')));
+          L.push('      Operations: ' + ((r.operations || ['*']).join(',')));
+        });
+      });
+      if (!(it.webhooks || []).length) L.push('  <none>');
+      return L.join('\n');
+    }
+    if (kind === 'certificates' || kind === 'certificaterequests' || kind === 'issuers' || kind === 'clusterissuers') {
+      kv('Name', it.name);
+      if (it.ns) kv('Namespace', it.ns);
+      var cmConds = (it.status && it.status.conditions) || [];
+      cmConds.forEach(function (c) {
+        L.push('Condition ' + (c.type || '') + ' ' + (c.status || '') + ' ' + (c.reason || '') + ' ' + (c.message || ''));
+      });
+      if (kind === 'certificates') {
+        var cref = (it.spec && it.spec.issuerRef) || {};
+        kv('Secret Name', (it.spec && it.spec.secretName) || '<none>');
+        kv('Issuer', (cref.kind || 'Issuer') + '/' + (cref.name || ''));
+        kv('DNS Names', ((it.spec && it.spec.dnsNames) || []).join(', ') || '<none>');
+        kv('Not After', (it.status && it.status.notAfter) || '<none>');
+        kv('Renewal Time', (it.status && it.status.renewalTime) || '<none>');
+        kv('Revision', String((it.status && it.status.revision) || 0));
+      }
+      else if (kind === 'issuers' || kind === 'clusterissuers') {
+        kv('Type', (it.spec && it.spec.ca) ? 'ca' : (it.spec && it.spec.acme) ? 'acme' : (it.spec && it.spec.selfSigned != null) ? 'selfSigned' : 'unknown');
+      }
+      else if (kind === 'certificaterequests') {
+        var rref = (it.spec && it.spec.issuerRef) || {};
+        kv('Issuer', (rref.kind || 'Issuer') + '/' + (rref.name || ''));
+        kv('DNS Names', ((it.spec && it.spec.dnsNames) || []).join(', ') || '<none>');
+      }
+      return L.join('\n');
+    }
     return JSON.stringify(it);
   };
 
@@ -1291,7 +1792,7 @@
     var p = parseArgs(args, { f: 'follow' });
     var f = p.flags;
     if (f.help) { this.line(cmdHelp('logs')); return 0; }
-    if (f.selector) throw new KErr('error: -l/--selector is not supported by the LensLite kubectl shim');
+    if (f.selector) throw new KErr('error: -l/--selector is not supported by the Vision kubectl shim');
     var target = p._[0] || '';
     if (!target) throw new KErr("error: expected 'logs [-f] [-n NAMESPACE] (POD | TYPE/NAME)'. Required resource not specified.");
     var info = await this.nsInfo(f);
@@ -1310,7 +1811,7 @@
       } else if (k === 'pods') {
         pod = st.pods.filter(function (x) { return x.ns === ns && x.name === sp.name; })[0];
         if (!pod) throw new KErr('Error from server (NotFound): pods "' + sp.name + '" not found');
-      } else throw new KErr('error: kubectl logs supports pods and deployments in LensLite — try "kubectl logs ' + target + '" with a pod name');
+      } else throw new KErr('error: kubectl logs supports pods and deployments in Vision — try "kubectl logs ' + target + '" with a pod name');
     } else {
       pod = st.pods.filter(function (x) { return x.ns === ns && x.name === target; })[0];
       if (!pod) throw new KErr('Error from server (NotFound): pods "' + target + '" not found');
@@ -1388,7 +1889,7 @@
       var tg = targets[i];
       var kind = kindOf(tg.type);
       if (!kind) throw new KErr('error: the server doesn\'t have a resource type "' + tg.type + '"');
-      if (kind !== 'deployments') throw new KErr('error: LensLite can only scale deployments (' + pluralName(kind) + ' are managed by the console)');
+      if (kind !== 'deployments') throw new KErr('error: Vision can only scale deployments (' + pluralName(kind) + ' are managed by the console)');
       if (!tg.name) { this.error('error: resource name is required'); code = 1; continue; }
       var dep = info.st.deployments.filter(function (d) { return d.ns === info.ns && d.name === tg.name; })[0];
       if (!dep) { this.error('Error from server (NotFound): deployments.apps "' + tg.name + '" not found'); code = 1; continue; }
@@ -1406,7 +1907,7 @@
     var p = parseArgs(args, { f: 'file' });
     var f = p.flags, pos = p._;
     if (f.help) { this.line(cmdHelp('apply')); return 0; }
-    if (f['dry-run']) throw new KErr('error: --dry-run is not supported by the LensLite kubectl shim');
+    if (f['dry-run']) throw new KErr('error: --dry-run is not supported by the Vision kubectl shim');
     var file = f.file || pos[0];
     if (!file || file === true) throw new KErr('error: must specify one of -f and -k');
     await this.nsInfo(f);
@@ -1432,7 +1933,7 @@
     var p = parseArgs(args, {});
     var f = p.flags, pos = p._.slice();
     if (f.help) { this.line(cmdHelp('delete')); return 0; }
-    if (f.file || f.f) throw new KErr('error: kubectl delete -f is not supported in LensLite — name the resource, e.g. kubectl delete deployment/web');
+    if (f.file || f.f) throw new KErr('error: kubectl delete -f is not supported in Vision — name the resource, e.g. kubectl delete deployment/web');
     if (!pos.length) throw new KErr('error: resource(s) were provided, but no name was specified.');
     var targets = [], first = pos.shift();
     if (first.indexOf('/') >= 0) {
@@ -1451,7 +1952,8 @@
       if (!kind) { this.error('error: the server doesn\'t have a resource type "' + tg.type + '"'); code = 1; continue; }
       if (kind === 'events' || kind === 'namespaces' || kind === 'pvs') { this.error('error: ' + pluralName(kind) + ' cannot be deleted directly — delete the PersistentVolumeClaim instead'); code = 1; continue; }
       if (!tg.name) { this.error('error: resource name is required'); code = 1; continue; }
-      var single = kind === 'pods' ? 'pod' : kind === 'deployments' ? 'deployment' : kind === 'services' ? 'service' : kind === 'pvcs' ? 'pvc' : kind === 'nodes' ? 'node' : kind === 'storageclasses' ? 'storageclass' : null;
+      var singleMap = { pods: 'pod', deployments: 'deployment', services: 'service', pvcs: 'pvc', nodes: 'node', storageclasses: 'storageclass', serviceaccounts: 'serviceaccount', secrets: 'secret', configmaps: 'configmap', clusterroles: 'clusterrole', roles: 'role', clusterrolebindings: 'clusterrolebinding', rolebindings: 'rolebinding', validatingwebhookconfigurations: 'validatingwebhookconfiguration', mutatingwebhookconfigurations: 'mutatingwebhookconfiguration', certificates: 'certificate', certificaterequests: 'certificaterequest', issuers: 'issuer', clusterissuers: 'clusterissuer' };
+      var single = singleMap[kind] || null;
       var res = await this.host.call('delete', { ns: info.ns, kind: single, name: tg.name });
       if (res && res.ok) this.line(resourceTitle(kind) + ' "' + tg.name + '" deleted');
       else if (ignore) { /* --ignore-not-found */ }
@@ -1466,25 +1968,143 @@
     var f = p.flags, pos = p._.slice();
     if (f.help) { this.line(cmdHelp('create')); return 0; }
     var what = (pos.shift() || '').toLowerCase();
-    if (what !== 'deployment' && what !== 'deploy') throw new KErr('error: LensLite kubectl supports "kubectl create deployment" only (use "kubectl apply -f file" for services)');
-    var name = pos.shift() || '';
-    if (!name) throw new KErr('error: NAME is required for create deployment');
-    if (!/^[a-z0-9]([-a-z0-9]{0,38}[a-z0-9])?$/.test(name)) throw new KErr('error: invalid deployment name "' + name + '": use lowercase letters, digits and dashes (max 40)');
-    var info = await this.nsInfo(f);
-    if (info.st.deployments.some(function (d) { return d.ns === info.ns && d.name === name; })) throw new KErr('Error from server (AlreadyExists): deployments.apps "' + name + '" already exists');
-    var rawImage = f.image != null ? String(f.image) : '';
-    if (!rawImage) throw new KErr('error: required flag(s) "image" not set');
-    var imageId = imageKey(rawImage);
-    var img = info.st.images.filter(function (i) { return i.id === imageId; })[0];
-    if (!img) throw new KErr('error: image "' + rawImage + '" is not available in LensLite (supported: ' + info.st.images.map(function (i) { return i.id; }).join(', ') + ')');
-    var repRaw = f.replicas != null ? String(f.replicas) : '1';
-    if (!/^\d+$/.test(repRaw)) throw new KErr('error: --replicas must be a non-negative integer');
-    var portRaw = f.port != null ? String(f.port) : String(img.port || 3000);
-    if (!/^\d+$/.test(portRaw) || parseInt(portRaw, 10) < 1 || parseInt(portRaw, 10) > 65535) throw new KErr('error: --port must be between 1 and 65535');
-    var res = await this.host.call('create-deployment', { ns: info.ns, name: name, image: imageId, replicas: parseInt(repRaw, 10), port: parseInt(portRaw, 10) });
-    if (!res || !res.ok) throw new KErr((res && res.message) || 'error: the deployment could not be created');
-    this.line('deployment.apps/' + name + ' created');
-    return 0;
+    var requireName = function (name, kind) {
+      if (!name) throw new KErr('error: NAME is required for create ' + kind);
+      if (!/^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$/.test(name)) throw new KErr('error: invalid ' + kind + ' name "' + name + '": use lowercase letters, digits and dashes');
+    };
+    if (what === 'deployment' || what === 'deploy') {
+      var name = pos.shift() || '';
+      if (!name) throw new KErr('error: NAME is required for create deployment');
+      if (!/^[a-z0-9]([-a-z0-9]{0,38}[a-z0-9])?$/.test(name)) throw new KErr('error: invalid deployment name "' + name + '": use lowercase letters, digits and dashes (max 40)');
+      var info = await this.nsInfo(f);
+      if (info.st.deployments.some(function (d) { return d.ns === info.ns && d.name === name; })) throw new KErr('Error from server (AlreadyExists): deployments.apps "' + name + '" already exists');
+      var rawImage = f.image != null ? String(f.image) : '';
+      if (!rawImage) throw new KErr('error: required flag(s) "image" not set');
+      var imageId = imageKey(rawImage);
+      var img = info.st.images.filter(function (i) { return i.id === imageId; })[0];
+      if (!img) throw new KErr('error: image "' + rawImage + '" is not available in Vision (supported: ' + info.st.images.map(function (i) { return i.id; }).join(', ') + ')');
+      var repRaw = f.replicas != null ? String(f.replicas) : '1';
+      if (!/^\d+$/.test(repRaw)) throw new KErr('error: --replicas must be a non-negative integer');
+      var portRaw = f.port != null ? String(f.port) : String(img.port || 3000);
+      if (!/^\d+$/.test(portRaw) || parseInt(portRaw, 10) < 1 || parseInt(portRaw, 10) > 65535) throw new KErr('error: --port must be between 1 and 65535');
+      var res = await this.host.call('create-deployment', { ns: info.ns, name: name, image: imageId, replicas: parseInt(repRaw, 10), port: parseInt(portRaw, 10) });
+      if (!res || !res.ok) throw new KErr((res && res.message) || 'error: the deployment could not be created');
+      this.line('deployment.apps/' + name + ' created');
+      return 0;
+    }
+    if (what === 'namespace' || what === 'ns') {
+      var nsName = pos.shift() || '';
+      requireName(nsName, 'namespace');
+      var rns = await this.host.call('create-namespace', { name: nsName });
+      if (!rns || !rns.ok) throw new KErr((rns && rns.message) || 'error: namespace could not be created');
+      this.line('namespace/' + nsName + ' created');
+      return 0;
+    }
+    if (what === 'serviceaccount' || what === 'sa') {
+      var saName = pos.shift() || '';
+      requireName(saName, 'serviceaccount');
+      var infoSa = await this.nsInfo(f);
+      var rsa = await this.host.call('create-sa', { ns: infoSa.ns, name: saName });
+      if (!rsa || !rsa.ok) throw new KErr((rsa && rsa.message) || 'error: serviceaccount could not be created');
+      this.line('serviceaccount/' + saName + ' created');
+      return 0;
+    }
+    if (what === 'secret') {
+      var sub = (pos.shift() || 'generic').toLowerCase();
+      if (['generic', 'docker-registry', 'tls'].indexOf(sub) < 0) throw new KErr('error: unsupported secret subtype "' + sub + '" (supported: generic, docker-registry, tls)');
+      var secName = pos.shift() || '';
+      requireName(secName, 'secret');
+      var infoSec = await this.nsInfo(f);
+      var data = {};
+      multiFlags(args, 'from-literal').forEach(function (kv) {
+        var i = kv.indexOf('=');
+        if (i < 1) throw new KErr('error: invalid --from-literal "' + kv + '" (expected key=value)');
+        data[kv.slice(0, i)] = kv.slice(i + 1);
+      });
+      multiFlags(args, 'from-file').forEach(function (spec) {
+        var i = spec.indexOf('=');
+        var key = i > 0 ? spec.slice(0, i) : spec.split('/').pop();
+        var file = i > 0 ? spec.slice(i + 1) : spec;
+        var abs = this.resolve(file);
+        var text = this.host.fs.read(abs);
+        if (text == null) throw new KErr('error: the path "' + file + '" does not exist');
+        data[key] = text;
+      }.bind(this));
+      if (!Object.keys(data).length) throw new KErr('error: at least one of --from-literal or --from-file is required');
+      var secType = f.type != null ? String(f.type) : (sub === 'tls' ? 'kubernetes.io/tls' : sub === 'docker-registry' ? 'kubernetes.io/dockerconfigjson' : 'Opaque');
+      var rsec = await this.host.call('create-secret', { ns: infoSec.ns, name: secName, type: secType, stringData: data });
+      if (!rsec || !rsec.ok) throw new KErr((rsec && rsec.message) || 'error: secret could not be created');
+      this.line('secret/' + secName + ' created');
+      return 0;
+    }
+    if (what === 'configmap' || what === 'cm') {
+      var cmName = pos.shift() || '';
+      requireName(cmName, 'configmap');
+      var infoCm = await this.nsInfo(f);
+      var cmData = {};
+      multiFlags(args, 'from-literal').forEach(function (kv) {
+        var i = kv.indexOf('=');
+        if (i < 1) throw new KErr('error: invalid --from-literal "' + kv + '" (expected key=value)');
+        cmData[kv.slice(0, i)] = kv.slice(i + 1);
+      });
+      multiFlags(args, 'from-file').forEach(function (spec) {
+        var i = spec.indexOf('=');
+        var key = i > 0 ? spec.slice(0, i) : spec.split('/').pop();
+        var file = i > 0 ? spec.slice(i + 1) : spec;
+        var abs = this.resolve(file);
+        var text = this.host.fs.read(abs);
+        if (text == null) throw new KErr('error: the path "' + file + '" does not exist');
+        cmData[key] = text;
+      }.bind(this));
+      var rcm = await this.host.call('create-configmap', { ns: infoCm.ns, name: cmName, data: cmData });
+      if (!rcm || !rcm.ok) throw new KErr((rcm && rcm.message) || 'error: configmap could not be created');
+      this.line('configmap/' + cmName + ' created');
+      return 0;
+    }
+    if (what === 'role' || what === 'clusterrole') {
+      var roleName = pos.shift() || '';
+      requireName(roleName, what);
+      var infoRole = await this.nsInfo(f);
+      var verbs = splitCommaList(f.verb);
+      var resources = splitCommaList(f.resource);
+      if (!verbs.length || !resources.length) throw new KErr('error: --verb and --resource are required');
+      var apiGroups = f['api-group'] != null ? splitCommaList(String(f['api-group'])) : [''];
+      var roleRules = [{ apiGroups: apiGroups, resources: resources, verbs: verbs }];
+      var rrole = what === 'role'
+        ? await this.host.call('create-role', { ns: infoRole.ns, name: roleName, rules: roleRules })
+        : await this.host.call('create-clusterrole', { ns: infoRole.ns, name: roleName, rules: roleRules });
+      if (!rrole || !rrole.ok) throw new KErr((rrole && rrole.message) || 'error: ' + what + ' could not be created');
+      this.line((what === 'role' ? 'role.rbac.authorization.k8s.io/' : 'clusterrole.rbac.authorization.k8s.io/') + roleName + ' created');
+      return 0;
+    }
+    if (what === 'rolebinding' || what === 'clusterrolebinding') {
+      var rbName = pos.shift() || '';
+      requireName(rbName, what);
+      var infoRb = await this.nsInfo(f);
+      var isCluster = what === 'clusterrolebinding';
+      var refName = f.clusterrole != null ? String(f.clusterrole) : (f.role != null ? String(f.role) : '');
+      if (!refName) throw new KErr('error: --clusterrole or --role is required');
+      var refKind = f.clusterrole != null ? 'ClusterRole' : 'Role';
+      if (isCluster && refKind !== 'ClusterRole') throw new KErr('error: ClusterRoleBinding requires --clusterrole');
+      var subjects = [];
+      multiFlags(args, 'serviceaccount').forEach(function (v) {
+        var parts = String(v).split(':');
+        var sname = parts.length > 1 ? parts[1] : parts[0];
+        var sns = parts.length > 1 ? parts[0] : infoRb.ns;
+        subjects.push({ kind: 'ServiceAccount', name: sname, namespace: sns });
+      });
+      multiFlags(args, 'user').forEach(function (v) { subjects.push({ kind: 'User', name: String(v), apiGroup: 'rbac.authorization.k8s.io' }); });
+      multiFlags(args, 'group').forEach(function (v) { subjects.push({ kind: 'Group', name: String(v), apiGroup: 'rbac.authorization.k8s.io' }); });
+      if (!subjects.length) throw new KErr('error: at least one of --serviceaccount, --user or --group is required');
+      var roleRef = { apiGroup: 'rbac.authorization.k8s.io', kind: refKind, name: refName };
+      var rrb = isCluster
+        ? await this.host.call('create-clusterrolebinding', { ns: infoRb.ns, name: rbName, roleRef: roleRef, subjects: subjects })
+        : await this.host.call('create-rolebinding', { ns: infoRb.ns, name: rbName, roleRef: roleRef, subjects: subjects });
+      if (!rrb || !rrb.ok) throw new KErr((rrb && rrb.message) || 'error: binding could not be created');
+      this.line((isCluster ? 'clusterrolebinding.rbac.authorization.k8s.io/' : 'rolebinding.rbac.authorization.k8s.io/') + rbName + ' created');
+      return 0;
+    }
+    throw new KErr('error: Vision kubectl supports create deployment|namespace|serviceaccount|secret generic|configmap|role|clusterrole|rolebinding|clusterrolebinding (use "kubectl apply -f file" for other kinds)');
   };
 
   P.kubeExpose = async function (args) {
@@ -1494,7 +2114,7 @@
     var typeTok = pos.shift() || '', depName = null;
     if (typeTok.indexOf('/') >= 0) { var sp = splitType(typeTok); typeTok = sp.type; depName = sp.name; }
     var kind = kindOf(typeTok);
-    if (kind !== 'deployments') throw new KErr('error: LensLite kubectl supports "kubectl expose deployment <name> --port=80" only');
+    if (kind !== 'deployments') throw new KErr('error: Vision kubectl supports "kubectl expose deployment <name> --port=80" only');
     if (!depName) depName = pos.shift() || '';
     if (!depName) throw new KErr('error: deployment name is required');
     var info = await this.nsInfo(f);
@@ -1521,7 +2141,7 @@
     var f = p.flags, pos = p._.slice();
     if (f.help) { this.line(cmdHelp('rollout')); return 0; }
     var sub = (pos.shift() || '').toLowerCase();
-    if (['restart', 'status', 'history'].indexOf(sub) < 0) throw new KErr('error: LensLite kubectl supports "rollout restart|status|history deployment/<name>"');
+    if (['restart', 'status', 'history'].indexOf(sub) < 0) throw new KErr('error: Vision kubectl supports "rollout restart|status|history deployment/<name>"');
     var typeTok = pos.shift() || '', name = null;
     if (typeTok.indexOf('/') >= 0) { var sp = splitType(typeTok); typeTok = sp.type; name = sp.name; }
     if (!name) name = pos.shift() || '';
@@ -1576,7 +2196,7 @@
     }
     if (sub === 'set-context') {
       var target = pos[0] || 'lenslite-local';
-      if (target !== 'lenslite-local') throw new KErr('error: cannot modify context "' + target + '": only "lenslite-local" exists in LensLite');
+      if (target !== 'lenslite-local') throw new KErr('error: cannot modify context "' + target + '": only "lenslite-local" exists in Vision');
       if (f.namespace == null) { this.line('Context "' + target + '" modified.'); return 0; }
       var ns = String(f.namespace);
       if (info.st.namespaces.indexOf(ns) < 0) throw new KErr('error: no namespace "' + ns + '" exists (available: ' + info.st.namespaces.join(', ') + ')');
@@ -1598,7 +2218,7 @@
     var what = (pos.shift() || '').toLowerCase();
     if (!what) throw new KErr("error: You must specify the type of resource to top. See 'kubectl top --help'.");
     var kind = kindOf(what);
-    if (kind !== 'nodes' && kind !== 'pods') throw new KErr('error: LensLite kubectl top supports nodes and pods');
+    if (kind !== 'nodes' && kind !== 'pods') throw new KErr('error: Vision kubectl top supports nodes and pods');
     var info = await this.nsInfo(p.flags);
     var ctx = { st: info.st, ns: info.ns, all: info.all, nowMs: Date.now() };
     var name = pos[0] || null;
@@ -1631,8 +2251,8 @@
     var info = await this.nsInfo({});
     this.line('Kubernetes control plane is running at ' + C.cyan + 'https://lenslite-local:6443' + C.reset);
     this.line('CoreDNS is running at ' + C.cyan + 'https://lenslite-local:6443/api/v1/namespaces/kube-system/services/kube-dns:dns/proxy' + C.reset);
-    if (info.st.meshUrl) this.line('LensLite service mesh is serving at ' + C.cyan + info.st.meshUrl + C.reset);
-    else this.line('LensLite service mesh is starting…');
+    if (info.st.meshUrl) this.line('Vision service mesh is serving at ' + C.cyan + info.st.meshUrl + C.reset);
+    else this.line('Vision service mesh is starting…');
     var nodes = this.nodeList(info.st);
     var readyNodes = nodes.filter(function (n) { return (n.status || 'Ready') === 'Ready'; }).length;
     this.line('Cluster is running in the browser · ' + readyNodes + '/' + nodes.length + ' nodes ' + C.green + 'Ready' + C.reset + ' · ' + this.mode + ' runtime');
@@ -1653,7 +2273,7 @@
     this.line('Client Version: v1.31.0-lenslite');
     this.line('Kustomize Version: v5.4.2-lenslite');
     this.line('Server Version: v1.31.0-lenslite');
-    this.line('Runtime: LensLite browser runtime (in-page JavaScript engine + container runtime)');
+    this.line('Runtime: Vision browser runtime (in-page JavaScript engine + container runtime)');
     return 0;
   };
 
@@ -1670,6 +2290,35 @@
       ['persistentvolumeclaims', 'pvc', 'v1', 'true', 'PersistentVolumeClaim'],
       ['persistentvolumes', 'pv', 'v1', 'false', 'PersistentVolume'],
       ['storageclasses', 'sc', 'storage.k8s.io/v1', 'false', 'StorageClass'],
+      ['serviceaccounts', 'sa', 'v1', 'true', 'ServiceAccount'],
+      ['secrets', '', 'v1', 'true', 'Secret'],
+      ['configmaps', 'cm', 'v1', 'true', 'ConfigMap'],
+      ['roles', '', 'rbac.authorization.k8s.io/v1', 'true', 'Role'],
+      ['clusterroles', '', 'rbac.authorization.k8s.io/v1', 'false', 'ClusterRole'],
+      ['rolebindings', '', 'rbac.authorization.k8s.io/v1', 'true', 'RoleBinding'],
+      ['clusterrolebindings', '', 'rbac.authorization.k8s.io/v1', 'false', 'ClusterRoleBinding'],
+      ['validatingwebhookconfigurations', 'vwc', 'admissionregistration.k8s.io/v1', 'false', 'ValidatingWebhookConfiguration'],
+      ['mutatingwebhookconfigurations', 'mwc', 'admissionregistration.k8s.io/v1', 'false', 'MutatingWebhookConfiguration'],
+      ['certificates', 'cert,certs', 'cert-manager.io/v1', 'true', 'Certificate'],
+      ['certificaterequests', 'cr,crs', 'cert-manager.io/v1', 'true', 'CertificateRequest'],
+      ['issuers', 'iss', 'cert-manager.io/v1', 'true', 'Issuer'],
+      ['clusterissuers', 'ciss', 'cert-manager.io/v1', 'false', 'ClusterIssuer'],
+      ['gatewayclasses', 'gc,gwc', 'gateway.networking.k8s.io/v1', 'false', 'GatewayClass'],
+      ['gateways', 'gtw,gw', 'gateway.networking.k8s.io/v1', 'true', 'Gateway'],
+      ['httproutes', 'hr', 'gateway.networking.k8s.io/v1', 'true', 'HTTPRoute'],
+      ['grpcroutes', 'gr', 'gateway.networking.k8s.io/v1', 'true', 'GRPCRoute'],
+      ['ciliumnetworkpolicies', 'cnp', 'cilium.io/v2', 'true', 'CiliumNetworkPolicy'],
+      ['ciliumegressgatewaypolicies', 'cegp', 'cilium.io/v2', 'false', 'CiliumEgressGatewayPolicy'],
+      ['cephclusters', 'cc', 'ceph.rook.io/v1', 'true', 'CephCluster'],
+      ['cephblockpools', 'cbp', 'ceph.rook.io/v1', 'true', 'CephBlockPool'],
+      ['cephfilesystems', 'cfs', 'ceph.rook.io/v1', 'true', 'CephFilesystem'],
+      ['fcmingresses', 'fcmi', 'fcm.lenslite.io/v1', 'true', 'FcmIngress'],
+      ['gitrepositories', 'gitrepo', 'source.toolkit.fluxcd.io/v1', 'true', 'GitRepository'],
+      ['ocirepositories', 'ocirepo', 'source.toolkit.fluxcd.io/v1', 'true', 'OCIRepository'],
+      ['helmrepositories', 'helmrepo', 'source.toolkit.fluxcd.io/v1', 'true', 'HelmRepository'],
+      ['helmcharts', 'hc', 'source.toolkit.fluxcd.io/v1', 'true', 'HelmChart'],
+      ['kustomizations', 'ks', 'kustomize.toolkit.fluxcd.io/v1', 'true', 'Kustomization'],
+      ['helmreleases', 'hr', 'helm.toolkit.fluxcd.io/v2', 'true', 'HelmRelease'],
     ]);
     return 0;
   };
@@ -1677,7 +2326,7 @@
   /* ---------- help text ---------- */
   P.kubeHelp = function () {
     [
-      C.bold + 'kubectl' + C.reset + ' controls the LensLite cluster (a kubectl-compatible shim over the console state).',
+      C.bold + 'kubectl' + C.reset + ' controls the Vision cluster (a kubectl-compatible shim over the console state).',
       '',
       C.bold + C.cyan + 'Basic Commands' + C.reset,
       '  get          Display pods, deployments, services, pvc, pv, sc, namespaces, events, nodes or all',

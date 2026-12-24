@@ -14,6 +14,7 @@ let stdinCtrl = null;
 let stdinData = null;
 let stdinQueue = [];
 let stdinOffset = 0;
+let stdinSeq = 0;
 let stdinClosed = false;
 let memory = null;
 let outText = "";
@@ -21,6 +22,7 @@ let argv = [];
 let envv = [];
 let EXIT = { __wasiExit: true };
 let finished = false;
+const sleepInt32 = new Int32Array(new SharedArrayBuffer(4));
 const decoder = new TextDecoder();
 const encoder = new TextEncoder();
 
@@ -28,8 +30,51 @@ function post(msg) {
   try { self.postMessage(msg); } catch { /* ignore */ }
 }
 
+function readCString(ptr, max = 512) {
+  try {
+    const base = ptr >>> 0;
+    let len = 0;
+    while (len < max && new Uint8Array(memory.buffer)[base + len] !== 0) len++;
+    return decoder.decode(new Uint8Array(memory.buffer, base, len));
+  } catch {
+    return "";
+  }
+}
+
+function flushStdout() {
+  if (!outText) return;
+  post({ type: "stdout", line: outText });
+  outText = "";
+}
+
 function guestU8(ptr, len) {
   return new Uint8Array(memory.buffer, ptr >>> 0, len >>> 0);
+}
+
+/* Host CSPRNG bridge for WASI random_get. This is an external browser/worker
+ * dependency, not an owned entropy source: if crypto.getRandomValues is
+ * missing or throws, random_get returns EIO instead of falling back to
+ * Math.random or zeros. */
+function hostEntropyFill(bytes) {
+  const c = typeof crypto !== "undefined" ? crypto : null;
+  if (!c || typeof c.getRandomValues !== "function") return false;
+  try {
+    for (let offset = 0; offset < bytes.length; offset += 65536) {
+      const chunk = bytes.subarray(offset, Math.min(bytes.length, offset + 65536));
+      if (chunk.buffer instanceof SharedArrayBuffer) {
+        const temp = new Uint8Array(chunk.length);
+        c.getRandomValues(temp);
+        chunk.set(temp);
+      }
+      else {
+        c.getRandomValues(chunk);
+      }
+    }
+    return true;
+  }
+  catch {
+    return false;
+  }
 }
 
 function readGuestString(ptr, len) {
@@ -132,21 +177,21 @@ function fillStdinQueue() {
 }
 
 function waitForStdinLine() {
-  let seq = Atomics.load(stdinCtrl, 0);
   for (;;) {
     if (Atomics.load(stdinCtrl, 2)) {
       stdinClosed = true;
       return false;
     }
     const cur = Atomics.load(stdinCtrl, 0);
-    if (cur !== seq) {
+    if (cur !== stdinSeq) {
       const len = Atomics.load(stdinCtrl, 1) | 0;
+      stdinSeq = cur;
       if (len < 0 || len > 8192) return false;
-      stdinQueue.push(new Uint8Array(stdinData.buffer, 0, len).slice());
+      stdinQueue.push(stdinData.slice(0, len));
       return true;
     }
     // Park until the page publishes a line (or 250ms passes so a close flag is noticed).
-    Atomics.wait(stdinCtrl, 0, seq, 250);
+    Atomics.wait(stdinCtrl, 0, stdinSeq, 250);
   }
 }
 
@@ -246,12 +291,7 @@ const wasi = {
     return 0;
   },
   random_get(ptr, len) {
-    const bytes = guestU8(ptr, len);
-    for (let i = 0; i < bytes.length; i += 65536) {
-      const chunk = bytes.subarray(i, Math.min(bytes.length, i + 65536));
-      crypto.getRandomValues(chunk);
-    }
-    return 0;
+    return hostEntropyFill(guestU8(ptr, len)) ? 0 : 29; // EIO when host CSPRNG is unavailable
   },
   fd_write(fd, iovsPtr, iovsLen, nwrittenPtr) {
     if (fd === 1 || fd === 2) return writeStdout(iovsPtr, iovsLen, nwrittenPtr);
@@ -280,9 +320,62 @@ const wasi = {
   fd_prestat_dir_name() { return 8; },
   path_open() { return 8; },
   sched_yield() { return 0; },
-  poll_oneoff() { return 52; },
+  poll_oneoff(inPtr, outPtr, nsubscriptions, neventsPtr) {
+    const n = nsubscriptions | 0;
+    if (n <= 0) {
+      if (neventsPtr) writeU32(neventsPtr, 0);
+      return 22; // EINVAL
+    }
+    const view = memView();
+    const nowFor = (clockId) => clockId === 0
+      ? BigInt(Date.now()) * 1000000n
+      : BigInt(Math.round(performance.now() * 1e6));
+    const subs = [];
+    for (let i = 0; i < n; i++) {
+      const base = (inPtr >>> 0) + i * 48;
+      const userdata = view.getBigUint64(base, true);
+      const type = guestU8(base + 8, 1)[0];
+      if (type !== 0) {
+        // Only clock subscriptions are implemented; report unsupported for fd waits.
+        subs.push({ userdata, type, error: 52, clockId: 0, deadline: null });
+        continue;
+      }
+      const clockId = view.getUint32(base + 16, true);
+      let timeout = view.getBigUint64(base + 24, true);
+      const flags = view.getUint16(base + 40, true);
+      if ((flags & 1) === 0) timeout += nowFor(clockId); // relative unless ABSTIME
+      subs.push({ userdata, type: 0, error: 0, clockId, deadline: timeout });
+    }
+    // Park the dedicated module worker until the earliest clock subscription is due.
+    for (;;) {
+      let minWaitNs = null;
+      let readyClocks = 0;
+      for (const sub of subs) {
+        if (sub.deadline === null) continue;
+        const remaining = sub.deadline - nowFor(sub.clockId);
+        if (remaining <= 0n) { readyClocks++; continue; }
+        if (minWaitNs === null || remaining < minWaitNs) minWaitNs = remaining;
+      }
+      if (readyClocks > 0 || minWaitNs === null) break;
+      const ms = Math.max(1, Math.min(Math.ceil(Number(minWaitNs) / 1e6), 3600000));
+      Atomics.wait(sleepInt32, 0, 0, ms);
+    }
+    let count = 0;
+    for (const sub of subs) {
+      if (sub.deadline !== null && sub.deadline - nowFor(sub.clockId) > 0n) continue;
+      const ebase = (outPtr >>> 0) + count * 32;
+      guestU8(ebase, 32).fill(0);
+      view.setBigUint64(ebase, sub.userdata, true);
+      view.setUint16(ebase + 8, sub.error, true);
+      view.setUint8(ebase + 10, sub.type);
+      count++;
+    }
+    if (neventsPtr) writeU32(neventsPtr, count);
+    return 0;
+  },
   proc_exit(code) {
     finished = true;
+    flushStdout();
     post({ type: "exit", code: code | 0 });
     throw EXIT;
   },
@@ -305,25 +398,43 @@ self.onmessage = async (ev) => {
   usbCtrl = new Int32Array(usbSab, 65536, 16);
   stdinCtrl = new Int32Array(stdinSab, 0, 8);
   stdinData = new Uint8Array(stdinSab, 32);
-  argv = ["fingerprint-daemon", ...(msg.args || [])];
+  argv = Array.isArray(msg.argv) ? msg.argv.map((a) => String(a)) : ["fingerprint-daemon", ...(msg.args || [])];
   envv = msg.env || [];
   stdinQueue = [];
   stdinOffset = 0;
+  stdinSeq = Atomics.load(stdinCtrl, 0);
   stdinClosed = false;
   outText = "";
   try {
     const imports = {
       wasi_snapshot_preview1: wasi,
       lens: lensImports,
+      env: {
+        // AssemblyScript modules compiled with the stub runtime import
+        // env.abort for bounds/runtime traps. Report it as a guest error
+        // instead of letting the worker die.
+        abort(msgPtr, filePtr, line, col) {
+          const message = msgPtr ? readCString(msgPtr) : "abort";
+          const file = filePtr ? readCString(filePtr) : "index.ts";
+          post({ type: "error", error: "AssemblyScript abort: " + message + " (" + file + ":" + (line | 0) + ":" + (col | 0) + ")" });
+          throw new Error("abort");
+        },
+      },
     };
     const { instance } = await WebAssembly.instantiate(msg.wasm, imports);
     memory = instance.exports.memory;
     post({ type: "started" });
     try {
       instance.exports._start();
-      if (!finished) post({ type: "exit", code: 0 });
+      if (!finished) {
+        flushStdout();
+        post({ type: "exit", code: 0 });
+      }
     } catch (e) {
-      if (e !== EXIT) post({ type: "error", error: String(e && e.stack ? e.stack : e) });
+      if (e !== EXIT) {
+        flushStdout();
+        post({ type: "error", error: String(e && e.stack ? e.stack : e) });
+      }
     }
   } catch (e) {
     post({ type: "error", error: String(e && e.stack ? e.stack : e) });

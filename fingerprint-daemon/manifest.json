@@ -1,0 +1,32 @@
+{
+  "schema": "lenslite.wasi.manifest/v1",
+  "id": "fingerprint-daemon",
+  "name": "Goodix fingerprint daemon",
+  "version": "0.1.0",
+  "category": "device.identity",
+  "runtime": "wasi-preview1",
+  "vendor": { "id": "goodix", "name": "Goodix" },
+  "devices": [
+    {
+      "bus": "usb",
+      "class": "fingerprint-reader",
+      "vendorIds": ["0x27c6"],
+      "productIds": ["0x609c"]
+    }
+  ],
+  "provides": [
+    "lens.device.fingerprint-reader.v1",
+    "lens.ui.fingerprint.reader.v1"
+  ],
+  "requires": [
+    "lens.host.device-identity.v1",
+    "lens.host.fingerprint-reader.v1",
+    "lens.host.ui-surface.v1",
+    "lens.host.usb-request.v1"
+  ],
+  "dependencies": [],
+  "ui": {
+    "protocol": "lenslite-ui/v1",
+    "surface": "fingerprint.reader"
+  }
+}
