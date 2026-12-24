@@ -159,6 +159,7 @@ function publishAssets(destAssets) {
 /* Root entry for static hosts that serve the repository root. */
 mkdirSync(outDir, { recursive: true });
 copyFileSync(join(dist, "index.html"), out);
+copyFileSync(join(dist, "index.html"), join(outDir, "404.html"));
 publishAssets(join(outDir, "assets"));
 writeFileSync(join(outDir, "_headers"), headers);
 
@@ -166,6 +167,8 @@ writeFileSync(join(outDir, "_headers"), headers);
 const pub = join(repoRoot, "public");
 mkdirSync(pub, { recursive: true });
 copyFileSync(join(dist, "index.html"), join(pub, "index.html"));
+// GitHub Pages serves this shell for deep links under /lenslite/.
+copyFileSync(join(dist, "index.html"), join(pub, "404.html"));
 publishAssets(join(pub, "assets"));
 // User-published WASI images are stored in browser IndexedDB and replicated to
 // the self-hosted mesh CAS. Do not duplicate repo images into dist/public.

@@ -9,9 +9,12 @@ console/node_modules/
 
 # generated console output (build with `npm run build`)
 /index.html
+/404.html
 /_headers
 /sw.js
 /public/index.html
+/public/404.html
+/404.html
 /public/_headers
 /assets/
 /unkernel/

@@ -54,6 +54,9 @@ check("entry script stays lean", entryBytes > 0 && entryBytes < 1_500_000, `${(e
 check("lazy Studio compiler chunk emitted", largestAsset > 2_500_000, `${(largestAsset / 1024).toFixed(1)} KB largest`);
 check("no runtime CDN script imports", !/esm\.sh\/|unpkg\.com\/|cdn\.jsdelivr\.net\/|https:\/\/esm\.sh/i.test(html + "\n" + allAssetText));
 check("stylesheet present", cssAssets.length > 0 && cssAssets.some((f) => statSync(join(assetsDir, f)).size > 0), cssAssets.join(", "));
+const notFoundPath = join(targetDir, "404.html");
+const notFoundHtml = existsSync(notFoundPath) ? readFileSync(notFoundPath, "utf8") : "";
+check("SPA 404 fallback uses local base assets", existsSync(notFoundPath) && entryRefs.length > 0 && entryRefs.every((r) => notFoundHtml.includes('src="' + r + '"')), existsSync(notFoundPath) ? notFoundPath : "missing");
 check("kube-core engine embedded", /LensKube/.test(allAssetText));
 check("xterm WebGL addon embedded", /WebglAddon|webgl/i.test(allAssetText));
 check("IndexedDB persistence embedded", /indexedDB/i.test(allAssetText));
