@@ -1,5 +1,6 @@
 import { For, Show, createSignal, createMemo, onMount, onCleanup } from "solid-js";
 import { S } from "@/lib/store";
+import { startGoogleGmailImport } from "@/lib/google-gmail";
 import { PageHeader, CardBox, StatCard, Chip, EmptyState, SubTabs, TimeAgo, inputCls, selectCls, textareaCls, labelCls, HelpPopover, CopyButton } from "@/components/common";
 import { Button } from "@/components/ui/button";
 import { toast } from "@/lib/toast";
@@ -320,6 +321,12 @@ function MarketplacePanel() {
             return "Mailbox verified · " + res.inbox + " inbox · " + res.sent + " sent";
         });
     }
+    async function doPullGmail() {
+        await run("gmail", async () => {
+            await startGoogleGmailImport();
+            return "Redirecting to Google for Gmail access…";
+        });
+    }
     async function doHostPhone() {
         await run("phone", async () => {
             const res = await hostPhone({ number: phoneNumber().trim(), capabilities: ["voice", "sms"] });
@@ -473,7 +480,7 @@ function MarketplacePanel() {
           </Show>
         </CardBox>
 
-        <CardBox title={<span class="flex items-center gap-2"><Plus class="size-3.5 text-blue-300"/>Email hosting .mail.mesh<HelpPopover title="Browser mail" label="About email hosting"><p>Mailboxes are signed .mail.mesh addresses. Messages are signed objects with a from/to/subject/body, freshness checked and stored locally for hosted recipients, or relayed as peer frames/gateway marketplace records. This is browser-native store-and-forward, not SMTP/IMAP.</p></HelpPopover></span>} right={<span class="font-mono text-[10px] text-muted-foreground">{mp().mail.addresses.length} mailbox(es)</span>} bodyClass="p-4">
+        <CardBox title={<span class="flex items-center gap-2"><Plus class="size-3.5 text-blue-300"/>Email hosting .mail.mesh + Gmail<HelpPopover title="Browser mail" label="About email hosting"><p>Mailboxes are signed .mail.mesh addresses. Messages are signed objects with a from/to/subject/body, freshness checked and stored locally for hosted recipients, or relayed as peer frames/gateway marketplace records. This is browser-native store-and-forward, not SMTP/IMAP. Pull Gmail imports recent inbox emails directly from Gmail in this browser using OAuth 2.0 + PKCE with the same Google web-client credentials as Google Contacts; the access token stays in memory only and is revoked after the pull.</p></HelpPopover></span>} right={<span class="font-mono text-[10px] text-muted-foreground">{mp().mail.addresses.length} mailbox(es) · {mp().mail.gmail.length} Gmail</span>} bodyClass="p-4">
           <div class="grid gap-2 sm:grid-cols-[1fr_auto]">
             <input class={inputCls} value={mailLocal()} onInput={(e) => setMailLocal(e.currentTarget.value)} placeholder="local part (alice)" aria-label="Mailbox local part"/>
             <Button size="sm" class="h-9" disabled={!!busy()} onClick={() => void doHostMailbox()}><Plus class="size-3.5"/>Host mailbox</Button>
@@ -492,11 +499,28 @@ function MarketplacePanel() {
           <div class="mt-2 flex flex-wrap gap-2">
             <Button size="sm" class="h-8" disabled={!!busy()} onClick={() => void doSendMail()}><ArrowUpRight class="size-3.5"/>Send signed mail</Button>
             <Button variant="outline" size="sm" class="h-8" disabled={!!busy()} onClick={() => void doVerifyMail()}><ShieldCheck class="size-3.5"/>Verify mailbox</Button>
+            <Button variant="outline" size="sm" class="h-8" disabled={!!busy()} onClick={() => void doPullGmail()} title="Pull recent inbox emails directly from Gmail; the access token stays in memory and is revoked after the pull"><Show when={busy() === "gmail"} fallback={<RefreshCw class="size-3.5"/>}><RefreshCw class="size-3.5 animate-spin"/></Show>Pull Gmail</Button>
           </div>
           <div class="mt-3 grid gap-2 text-[10.5px] sm:grid-cols-2">
             <div class="rounded-lg border border-border/60 bg-background/35 p-2"><div class="mb-1 text-[10px] uppercase tracking-[0.1em] text-muted-foreground">Inbox ({mp().mail.inbox.length})</div><For each={mp().mail.inbox.slice(0, 4)}>{(m) => <div class="truncate text-foreground/85" title={m.body}>{m.from} · {m.subject}</div>}</For><Show when={!mp().mail.inbox.length}><div class="text-muted-foreground">No messages</div></Show></div>
             <div class="rounded-lg border border-border/60 bg-background/35 p-2"><div class="mb-1 text-[10px] uppercase tracking-[0.1em] text-muted-foreground">Sent ({mp().mail.sent.length})</div><For each={mp().mail.sent.slice(0, 4)}>{(m) => <div class="truncate text-foreground/85" title={m.body}>→ {m.to} · {m.subject}</div>}</For><Show when={!mp().mail.sent.length}><div class="text-muted-foreground">No messages</div></Show></div>
           </div>
+          <Show when={mp().mail.gmail.length} fallback={<div class="mt-3 text-[10.5px] leading-relaxed text-muted-foreground">Pull Gmail to import up to 50 recent inbox emails locally with the same from/to/subject/body/sentAt keys as mail messages. The access token stays in memory only and is revoked after the pull.</div>}>
+            <div class="mt-3 rounded-lg border border-border/60 bg-background/35 p-2 text-[10.5px]">
+              <div class="mb-1 text-[10px] uppercase tracking-[0.1em] text-muted-foreground">Gmail ({mp().mail.gmail.length})</div>
+              <div class="space-y-1">
+                <For each={mp().mail.gmail.slice(0, 10)}>{(m) => (
+                  <details class="rounded-md border border-border/50 bg-background/35 px-2 py-1">
+                    <summary class="cursor-pointer list-none truncate text-foreground/85">{m.subject || "(no subject)"} <span class="text-muted-foreground">· {m.from}{m.sentAt ? " · " + new Date(m.sentAt).toLocaleDateString() : ""}</span></summary>
+                    <div class="mt-1 space-y-1 border-t border-border/50 pt-1">
+                      <div class="truncate text-muted-foreground">To: {m.to || "—"}</div>
+                      <div class="max-h-40 overflow-y-auto whitespace-pre-wrap text-foreground/85">{m.body || m.snippet || ""}</div>
+                    </div>
+                  </details>
+                )}</For>
+              </div>
+            </div>
+          </Show>
         </CardBox>
 
         <CardBox title={<span class="flex items-center gap-2"><Radio class="size-3.5 text-cyan-300"/>Host phone calls</span>} right={<span class="font-mono text-[10px] text-muted-foreground">mesh telephony</span>} bodyClass="p-4">

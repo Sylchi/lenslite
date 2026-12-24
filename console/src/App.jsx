@@ -13,6 +13,8 @@ import { initMeshExchange } from "@/lib/mesh-exchange";
 import { initMarketplace } from "@/lib/marketplace";
 import { initCrosschain } from "@/lib/crosschain";
 import { completeGoogleContactsRedirect } from "@/lib/google-contacts";
+import { completeGoogleGmailRedirect } from "@/lib/google-gmail";
+import { readGooglePending } from "@/lib/google-oauth";
 import { toast } from "@/lib/toast";
 const VisionView = lazy(() => import("@/views/Vision").then((m) => ({ default: m.VisionView })));
 const HomeView = lazy(() => import("@/views/Home").then((m) => ({ default: m.HomeView })));
@@ -282,7 +284,7 @@ export function App() {
         initMeshExchange();
         void initMarketplace();
         void initCrosschain();
-        void completeGoogleContactsRedirect()
+        const finishGoogleContacts = () => completeGoogleContactsRedirect()
             .then((result) => {
             if (!result)
                 return;
@@ -293,6 +295,22 @@ export function App() {
             toast("Google Contacts import failed: " + (err && err.message ? err.message : String(err)), "err");
             navigate("contacts");
         });
+        const finishGoogleGmail = () => completeGoogleGmailRedirect()
+            .then((result) => {
+            if (!result)
+                return;
+            toast("Pulled " + result.imported + " email" + (result.imported === 1 ? "" : "s") + " from Gmail" + (result.truncated ? " (first " + result.fetched + ")" : ""), "ok");
+            navigate("exchange");
+        })
+            .catch((err) => {
+            toast("Gmail pull failed: " + (err && err.message ? err.message : String(err)), "err");
+            navigate("exchange");
+        });
+        const pendingGoogleOAuth = readGooglePending();
+        if (pendingGoogleOAuth && pendingGoogleOAuth.kind === "gmail")
+            void finishGoogleGmail();
+        else
+            void finishGoogleContacts();
         void import("@/lib/mutations")
             .then((m) => m.bootCluster())
             .then(() => initRealCluster())

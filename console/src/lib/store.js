@@ -96,7 +96,7 @@ export function emptyMarketplaceState() {
         websites: [],
         peerAttestations: [],
         peerAvailability: [],
-        mail: { addresses: [], inbox: [], sent: [], error: "" },
+        mail: { addresses: [], inbox: [], sent: [], gmail: [], error: "" },
         databases: [],
         compute: { jobs: [], lastResult: null },
         updatedAt: 0,
@@ -214,6 +214,7 @@ export function hydrateMarketplaceState(raw) {
         addresses: Array.isArray(mail.addresses) ? mail.addresses.filter((x) => typeof x === "string").slice(0, 16) : [],
         inbox: Array.isArray(mail.inbox) ? cloneJson(mail.inbox.slice(-200), []) : [],
         sent: Array.isArray(mail.sent) ? cloneJson(mail.sent.slice(-200), []) : [],
+        gmail: Array.isArray(mail.gmail) ? cloneJson(mail.gmail.slice(-200), []) : [],
         error: typeof mail.error === "string" ? mail.error.slice(0, 240) : "",
     };
     base.databases = Array.isArray(raw.databases) ? cloneJson(raw.databases.slice(0, 32), []) : [];
@@ -491,6 +492,7 @@ export function serializeMarketplaceState(mp) {
             addresses: (m.mail?.addresses || []).slice(0, 16),
             inbox: copy((m.mail?.inbox || []).slice(-200)) || [],
             sent: copy((m.mail?.sent || []).slice(-200)) || [],
+            gmail: copy((m.mail?.gmail || []).slice(-200)) || [],
             error: m.mail?.error || "",
         },
         databases: copy((m.databases || []).slice(0, 32)) || [],
