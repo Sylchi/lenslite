@@ -404,12 +404,137 @@ const httpShim = {
 };
 const pendingHttpGet = new Map();
 
+class FetchHeaders {
+  constructor(init) {
+    this._map = new Map();
+    if (!init) return;
+    if (typeof init.forEach === 'function') {
+      init.forEach((v, k) => this.append(k, v));
+      return;
+    }
+    if (Array.isArray(init)) {
+      for (const pair of init) if (pair && pair.length >= 2) this.append(pair[0], pair[1]);
+      return;
+    }
+    if (typeof init === 'object') {
+      for (const k of Object.keys(init)) {
+        const v = init[k];
+        if (v != null) this.append(k, Array.isArray(v) ? v.join(', ') : String(v));
+      }
+    }
+  }
+  append(name, value) {
+    const k = String(name).toLowerCase();
+    const v = String(value);
+    this._map.set(k, this._map.has(k) ? this._map.get(k) + ', ' + v : v);
+  }
+  set(name, value) { this._map.set(String(name).toLowerCase(), String(value)); }
+  get(name) {
+    const v = this._map.get(String(name).toLowerCase());
+    return v === undefined ? null : v;
+  }
+  has(name) { return this._map.has(String(name).toLowerCase()); }
+  delete(name) { this._map.delete(String(name).toLowerCase()); }
+  forEach(cb, thisArg) { for (const [k, v] of this._map) cb.call(thisArg, v, k, this); }
+  entries() { return this._map.entries(); }
+  keys() { return this._map.keys(); }
+  values() { return this._map.values(); }
+  [Symbol.iterator]() { return this._map.entries(); }
+}
+
+class FetchResponse {
+  constructor(status, headers, bytes) {
+    this.status = Number(status) || 0;
+    this.statusText = '';
+    this.ok = this.status >= 200 && this.status < 300;
+    this.headers = headers instanceof FetchHeaders ? headers : new FetchHeaders(headers || {});
+    this._bytes = bytes instanceof Uint8Array ? bytes : new Uint8Array();
+    this.bodyUsed = false;
+  }
+  async arrayBuffer() {
+    this.bodyUsed = true;
+    return this._bytes.slice().buffer;
+  }
+  async text() {
+    this.bodyUsed = true;
+    return new TextDecoder().decode(this._bytes);
+  }
+  async json() {
+    return JSON.parse(await this.text());
+  }
+  async blob() {
+    this.bodyUsed = true;
+    return new Blob([this._bytes], { type: this.headers.get('content-type') || '' });
+  }
+}
+
+function isInternalFetchUrl(raw) {
+  const text = String(raw || '');
+  if (!text) return true;
+  if (text.startsWith('/')) return true;
+  let u;
+  try {
+    u = new URL(text, 'http://mesh.lenslite.local/');
+  } catch (e) {
+    return true;
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+  if (u.pathname.startsWith('/__')) return true;
+  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return true;
+  if (host === 'mesh' || host === 'mesh.lenslite.local' || host === 'localhost' || host === '127.0.0.1' || host === '::1') return true;
+  if (!host.includes('.')) return true;
+  return host.endsWith('.mesh.lenslite.local') || host.endsWith('.cluster.local') || host.endsWith('.svc') ||
+    host.endsWith('.svc.mesh') || host.endsWith('.pod.mesh');
+}
+
+let nextFetchId = 0;
+const pendingFetches = new Map();
+
+async function fetchShim(input, init) {
+  const opts = init || {};
+  const raw = typeof input === 'string' ? input : (input && input.url) || String(input);
+  if (!isInternalFetchUrl(raw)) return fetch(input, init);
+  const method = String(opts.method || (input && typeof input === 'object' && input.method) || 'GET').toUpperCase();
+  const headers = {};
+  const addHeaders = (h) => {
+    if (!h) return;
+    if (typeof h.forEach === 'function') {
+      h.forEach((v, k) => { headers[k] = String(v); });
+      return;
+    }
+    if (Array.isArray(h)) {
+      for (const pair of h) if (pair && pair.length >= 2) headers[pair[0]] = String(pair[1]);
+      return;
+    }
+    if (typeof h === 'object')
+      for (const k of Object.keys(h)) if (h[k] != null) headers[k] = String(h[k]);
+  };
+  if (input && typeof input === 'object' && input.headers) addHeaders(input.headers);
+  addHeaders(opts.headers);
+  let body = new Uint8Array();
+  try {
+    if (opts.body != null) body = textBytes(opts.body);
+    else if (input && typeof input === 'object' && input.body != null && typeof input.arrayBuffer === 'function' && method !== 'GET' && method !== 'HEAD')
+      body = new Uint8Array(await input.arrayBuffer());
+  } catch (e) { /* empty body */ }
+  const id = 'f' + (++nextFetchId);
+  return await new Promise((resolve, reject) => {
+    pendingFetches.set(id, { resolve, reject });
+    post({
+      type: 'http-get', id, url: raw,
+      options: { method, headers },
+      body: body.length ? encode64(body) : '',
+    });
+  });
+}
+
 const makeRequire = (fromDir) => {
   const req = (spec) => {
     if (spec === 'fs' || spec === 'node:fs') return fsShim;
     if (spec === 'path' || spec === 'node:path') return pathShim;
     if (spec === 'os' || spec === 'node:os') return osShim;
-    if (spec === 'http' || spec === 'node:http') return httpShim;
+    if (spec === 'http' || spec === 'node:http' || spec === 'https' || spec === 'node:https') return httpShim;
     if (spec === 'process' || spec === 'node:process') return processShim;
     if (spec === 'buffer' || spec === 'node:buffer') return { Buffer };
     let file = String(spec);
@@ -434,7 +559,7 @@ function runSource(src, filename, mod, exports) {
   const cons = { log: (...a) => emitLog('log', a), info: (...a) => emitLog('info', a), warn: (...a) => emitLog('warn', a), error: (...a) => emitLog('error', a), debug: (...a) => emitLog('debug', a), dir: (x) => emitLog('log', [x]) };
   const AsyncFunction = Object.getPrototypeOf(async function () { }).constructor;
   const fn = new AsyncFunction('console', 'require', 'module', 'exports', 'process', '__filename', '__dirname', 'Buffer', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'URL', 'URLSearchParams', 'TextEncoder', 'TextDecoder', 'fetch', 'structuredClone', src);
-  return fn(cons, req, mod, exports, processShim, filename, dir, Buffer, setTimeout, clearTimeout, setInterval, clearInterval, URL, URLSearchParams, TextEncoder, TextDecoder, fetch.bind(globalThis), structuredClone);
+  return fn(cons, req, mod, exports, processShim, filename, dir, Buffer, setTimeout, clearTimeout, setInterval, clearInterval, URL, URLSearchParams, TextEncoder, TextDecoder, fetchShim, structuredClone);
 }
 
 self.onmessage = async (ev) => {
@@ -497,6 +622,12 @@ self.onmessage = async (ev) => {
     return;
   }
   if (msg.type === 'http-get-response') {
+    const pendingFetch = pendingFetches.get(msg.id);
+    if (pendingFetch) {
+      pendingFetches.delete(msg.id);
+      pendingFetch.resolve(new FetchResponse(msg.status || 502, msg.headers || {}, decode64(msg.body || '')));
+      return;
+    }
     const cb = pendingHttpGet.get(msg.id);
     pendingHttpGet.delete(msg.id);
     if (!cb) return;
@@ -515,6 +646,10 @@ self.onmessage = async (ev) => {
     return;
   }
   if (msg.type === 'terminate') {
+    for (const [, pending] of pendingFetches) {
+      try { pending.reject(new Error('worker terminated')); } catch (e) { /* ignore */ }
+    }
+    pendingFetches.clear();
     self.close();
   }
 };

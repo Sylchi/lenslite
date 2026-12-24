@@ -146,7 +146,7 @@ export function OverviewView() {
             <div class="mb-2 flex items-center gap-2 text-[12.5px] font-medium text-foreground">
               <Route class="size-3.5 text-blue-400"/>Service mesh
               <HelpPopover title="Service mesh" label="About the service mesh" class="ml-auto" width="w-[min(300px,calc(100vw-24px))]">
-                <p>Containers resolve each other by <span class="font-mono text-foreground/80">ns/service</span> through a round-robin proxy — no pod names, no host ports.</p>
+                <p>Containers resolve each other by <span class="font-mono text-foreground/80">ns/service</span>, <span class="font-mono text-foreground/80">&lt;service&gt;.&lt;ns&gt;.svc.cluster.local</span> or pod DNS through the browser-internal round-robin proxy — no pod names, no host ports, no CORS relay.</p>
               </HelpPopover>
             </div>
             <div class="relative">

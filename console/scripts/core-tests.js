@@ -29,6 +29,7 @@ import { ROOK_BLOCK_PROVISIONER, ROOK_CEPHFS_PROVISIONER, ROOK_BLOCK_STORAGECLAS
 import { DEFAULT_EGRESS_RELAY, parseCidr, ipInCidrs, isDisallowedEgressHost, normalizeEgressGatewayPolicy, evaluateEgress, fetchEgress, egressSummary } from "../src/lib/egress";
 import { normalizeFcmIngress, reconcileFcmIngresses, parseFcmMessage, verifyFcmJwt, ingestFcmMessage, handleFcmPushPayload, fcmSummary } from "../src/lib/fcm";
 import { applyAccessDoc, kubeApi, ensureAccessDefaults, primaryAdminToken, allApiResources } from "../src/lib/kubeapi";
+import { BrowserRuntime, browserFetch, isInternalRuntimeHost, parseRuntimeHost, setRuntime } from "../src/lib/runtime";
 import { normalizeGitRepository, normalizeOciRepository, normalizeHelmRepository, normalizeHelmChart, normalizeKustomization, normalizeHelmRelease, reconcileFlux, fluxSummary, clearFluxCache, buildKustomization, selectSemverVersion, parseFluxDuration } from "../src/lib/flux";
 import { GIT_API, GIT_STORAGE_KEY, gitCommit, gitConfig, gitLogout, gitReadFileBytes, gitTree, refreshGitSession, saveGitConfig } from "../src/lib/git";
 import { TAB_HEARTBEAT_INTERVAL_MS, TAB_MAX_GAP_MS, TAB_MICROS_PER_MS, HARDWARE_BUSES, SERVICE_KINDS, SERVICE_KIND_IDS, PRICE_UNITS, normalizeWebGPUAdapter, webgpuCapabilitySummary, selectComputeBackend, planWebGPUCompute, normalizeCapabilities, normalizeAttestationClaims, normalizeAttestationEvidence, createAttestationChallenge, validateAttestationChallenge, validateAttestationShape, createAttestationRecord, verifyAttestation, attestationSigningString, availabilityEarnedMicros, accrueTabTime, createAvailabilityReceipt, verifyAvailabilityReceipt, verifyAvailabilityChain, availabilitySigningString, normalizeServiceKind, normalizeServiceName, normalizeHostname, normalizePricing, createServiceRecord, verifyServiceRecord, serviceSigningString, normalizeMailAddress, parseMailAddress, mailboxAddress, createMailMessage, verifyMailMessage, mailSigningString, contentTypeForPath, normalizeWebsiteFilePath, normalizeWebsiteFiles, resolveWebsiteRequest, createDatabaseState, databasePut, databaseGet, databaseDelete, databaseQuery, databaseStats } from "../src/lib/marketplace-core";
@@ -3980,6 +3981,171 @@ await test("Gateway API and Cilium policy reconcile, route, redirect and enforce
     assert.equal(decision.kind, "redirect");
     assert.equal(decision.redirect.hostname, "secure.example.com");
     assert.equal(decision.redirect.statusCode, 301);
+});
+
+await test("browser-local k8s routes service/pod DNS and custom container fetches through the internal proxy", async () => {
+    resetFeatureState();
+    seedGatewayBackend();
+    const rt = new BrowserRuntime();
+    let res = await rt.fetchInternalUrl("http://web.default.svc.cluster.local/health");
+    assert.equal(res.status, 200);
+    let body = JSON.parse(new TextDecoder().decode(res.bytes));
+    assert.equal(body.ok, true);
+    assert.equal(body.pod, "web-1");
+    res = await rt.fetchInternalUrl("http://web.default.svc:80/health");
+    assert.equal(res.status, 200);
+    res = await rt.fetchInternalUrl("http://web.default.svc.mesh/health");
+    assert.equal(res.status, 200);
+    res = await rt.fetchInternalUrl("http://web.default.cluster.local/health");
+    assert.equal(res.status, 200);
+    res = await rt.fetchInternalUrl("http://web/health", { namespace: "default" });
+    assert.equal(res.status, 200);
+    res = await rt.fetchInternalUrl("http://web-1.default.pod.cluster.local/health");
+    assert.equal(res.status, 200);
+    res = await rt.fetchInternalUrl("http://missing.default.svc.cluster.local/health");
+    assert.equal(res.status, 404);
+    assert.equal(isInternalRuntimeHost("web.default.svc.cluster.local"), true);
+    assert.equal(isInternalRuntimeHost("https://web.default.svc.cluster.local:8080/x"), true);
+    assert.equal(isInternalRuntimeHost("http://10.43.0.10/health"), false);
+    assert.equal(isInternalRuntimeHost("https://example.com"), false);
+    assert.deepEqual(parseRuntimeHost("web.default.svc.cluster.local"), { kind: "service", name: "web", ns: "default" });
+    assert.deepEqual(parseRuntimeHost("web-1.default.pod.cluster.local"), { kind: "pod", name: "web-1", ns: "default" });
+
+    /* The shell/Node fetch helper also routes local cluster DNS through the
+       runtime proxy. */
+    setRuntime(rt);
+    try {
+        const proxied = await browserFetch("http://web.default.svc.cluster.local/health");
+        assert.equal(proxied.status, 200);
+        assert.equal((await proxied.json()).pod, "web-1");
+    }
+    finally {
+        setRuntime(null);
+    }
+
+    /* Cluster DNS names resolve to Services before Gateway host matching,
+       even when a Gateway listener/route has no hostname (catch-all). */
+    ensureGatewayDefaults();
+    S.deployments.push({ id: "dep-trap", ns: "default", name: "trap", replicas: 1 });
+    S.pods.push({ id: "pod-trap", depId: "dep-trap", ns: "default", name: "trap-1", status: "Running", port: 8080, ip: "10.0.0.6", nodeName: "lens-control-1" });
+    S.services.push({ id: "svc-trap", ns: "default", name: "trap", depId: "dep-trap", depName: "trap", port: 8080, clusterIP: "10.43.0.11" });
+    S.gateways.push(normalizeGateway({
+        metadata: { name: "catchall", namespace: "default" },
+        spec: { gatewayClassName: CILIUM_GATEWAY_CLASS, listeners: [{ name: "http", port: 80, protocol: "HTTP" }] },
+    }));
+    S.httpRoutes.push(normalizeHttpRoute({
+        metadata: { name: "catchall-route", namespace: "default" },
+        spec: { parentRefs: [{ name: "catchall" }], rules: [{ matches: [{ path: { type: "PathPrefix", value: "/" } }], backendRefs: [{ name: "trap", port: 8080 }] }] },
+    }));
+    assert.equal(reconcileGateways(), true);
+    res = await rt.fetchInternalUrl("http://web.default.svc.cluster.local/health");
+    assert.equal(res.status, 200);
+    body = JSON.parse(new TextDecoder().decode(res.bytes));
+    assert.equal(body.pod, "web-1");
+    res = await rt.fetchInternalUrl("http://app.example.com/health");
+    assert.equal(res.status, 200);
+    body = JSON.parse(new TextDecoder().decode(res.bytes));
+    assert.equal(body.pod, "trap-1");
+
+    /* A validating webhook on a synthetic cluster DNS URL reaches the page
+       runtime proxy rather than requiring network/CORS. */
+    ensureAccessDefaults();
+    const token = primaryAdminToken();
+    const admissionCalls = [];
+    setRuntime({
+        meshUrl: "http://mesh.lenslite.local",
+        getServiceUrl(svc) { return this.meshUrl + "/__svc/" + svc.ns + "/" + svc.name + "/"; },
+        async fetchInternalUrl(u, o) {
+            admissionCalls.push({ u, o });
+            const review = JSON.parse(String(o.body));
+            return {
+                status: 200, headers: { "content-type": "application/json" },
+                bytes: encoder.encode(JSON.stringify({
+                    apiVersion: "admission.k8s.io/v1", kind: "AdmissionReview",
+                    response: { uid: review.request.uid, allowed: true },
+                })),
+            };
+        },
+    });
+    try {
+        S.validatingWebhooks.push({
+            id: "vwc-dns", name: "dns-hook", kind: "validating", createdAt: Date.now(),
+            webhooks: [{
+                name: "dns-hook.lenslite.io",
+                clientConfig: { url: "http://web.default.svc.cluster.local/admit" },
+                rules: [{ apiGroups: [""], apiVersions: ["v1"], operations: ["CREATE"], resources: ["configmaps"], scope: "Namespaced" }],
+                admissionReviewVersions: ["v1"], sideEffects: "None", failurePolicy: "Fail", timeoutSeconds: 5,
+            }],
+        });
+        const created = await kubeApi({
+            method: "POST", path: "/api/v1/namespaces/default/configmaps", token,
+            body: { apiVersion: "v1", kind: "ConfigMap", metadata: { name: "admission-dns", namespace: "default" }, data: { ok: "yes" } },
+        });
+        assert.equal(created.status, 201);
+        assert.equal(admissionCalls.length, 1);
+        assert.equal(admissionCalls[0].u, "http://web.default.svc.cluster.local/admit");
+        assert.equal(admissionCalls[0].o.method, "POST");
+    }
+    finally {
+        setRuntime(null);
+        S.validatingWebhooks = [];
+    }
+
+    const kubeapiSrc = readFileSync(join(root, "console/src/lib/kubeapi.js"), "utf8");
+    assert.match(kubeapiSrc, /isInternalRuntimeHost\(host\)/);
+    const mutationsSrc = readFileSync(join(root, "console/src/lib/mutations.js"), "utf8");
+    assert.doesNotMatch(mutationsSrc, /fetch\.bind\(globalThis\)/);
+    assert.match(mutationsSrc, /browserFetch\(input, init\)/);
+    const previewSrc = readFileSync(join(root, "console/src/components/PreviewDrawer.jsx"), "utf8");
+    assert.match(previewSrc, /const popup = window\.open\("", "_blank"\)/);
+    assert.match(previewSrc, /URL\.createObjectURL\(blob\)/);
+    assert.doesNotMatch(previewSrc, /window\.open\(u, "_blank", "noopener"\)/);
+
+    /* Execute the actual browser-worker source with a stub message port and
+       verify container fetch() routes through the page runtime instead of the
+       worker's native fetch. */
+    const workerSrc = readFileSync(join(root, "console/src/lib/wc/browser-worker.js"), "utf8");
+    const posted = [];
+    const fakeSelf = {
+        postMessage(msg) { posted.push(msg); },
+        close() {},
+        onmessage: null,
+    };
+    new Function("self", workerSrc)(fakeSelf);
+    const waitFor = async (fn) => {
+        const start = Date.now();
+        while (Date.now() - start < 1500) {
+            const value = fn();
+            if (value) return value;
+            await new Promise((r) => setTimeout(r, 5));
+        }
+        throw new Error("timed out waiting for worker message");
+    };
+    await fakeSelf.onmessage({ data: { type: "init", env: { PORT: "3000" }, files: {}, code: `
+        const http = require("http");
+        http.createServer(async (req, res) => {
+          const r = await fetch("http://web.default.svc.cluster.local/hello", {
+            method: "POST", headers: { "x-test": "1" }, body: "hello"
+          });
+          const text = await r.text();
+          res.writeHead(r.status, { "content-type": "application/json" });
+          res.end(JSON.stringify({ text, type: r.headers.get("content-type") }));
+        }).listen(3000);
+    ` } });
+    await fakeSelf.onmessage({ data: { type: "request", id: "req1", method: "GET", path: "/", headers: {}, body: "" } });
+    const httpGet = await waitFor(() => posted.find((m) => m.type === "http-get"));
+    assert.equal(httpGet.url, "http://web.default.svc.cluster.local/hello");
+    assert.equal(httpGet.options.method, "POST");
+    assert.equal(httpGet.options.headers["x-test"], "1");
+    assert.equal(Buffer.from(httpGet.body, "base64").toString(), "hello");
+    const reply = Buffer.from(JSON.stringify({ ok: true })).toString("base64");
+    await fakeSelf.onmessage({ data: { type: "http-get-response", id: httpGet.id, status: 200, headers: { "content-type": "application/json" }, body: reply } });
+    const responseMsg = await waitFor(() => posted.find((m) => m.type === "response" && m.id === "req1"));
+    assert.equal(responseMsg.status, 200);
+    assert.deepEqual(JSON.parse(Buffer.from(responseMsg.body, "base64").toString()), { text: "{\"ok\":true}", type: "application/json" });
+    await fakeSelf.onmessage({ data: { type: "terminate" } });
+    assert.doesNotMatch(workerSrc, /fetch\.bind\(globalThis\)/);
+    assert.match(workerSrc, /fetchShim/);
 });
 
 await test("Rook Ceph CRDs reconcile into CSI StorageClasses and honor reclaim policy", async () => {

@@ -3,6 +3,7 @@ import { preview, closePreview, logPod } from "@/lib/ui";
 import { serviceById, podById, endpointsFor } from "@/lib/store";
 import { getRuntime } from "@/lib/runtime";
 import { copyText } from "@/lib/core";
+import { toast } from "@/lib/toast";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Network, Box, RefreshCw, X, Copy, Terminal as TerminalIcon, RotateCw, ExternalLink } from "lucide-solid";
@@ -119,10 +120,44 @@ export function PreviewDrawer() {
     function reload() {
         setRev((r) => r + 1);
     }
-    function external() {
-        const u = frameUrl() || url();
-        if (u)
-            window.open(u, "_blank", "noopener");
+    /* Preview URLs are synthetic mesh addresses, so opening one directly would
+       leave the static host. Open the already-fetched blob, or fetch through
+       the internal runtime proxy before navigating the new tab. */
+    async function external() {
+        const u = url();
+        if (!u)
+            return;
+        const existing = frameUrl();
+        if (existing) {
+            window.open(existing, "_blank", "noopener");
+            return;
+        }
+        const rt = getRuntime();
+        if (!rt)
+            return;
+        const popup = window.open("", "_blank");
+        try {
+            const res = await rt.fetchUrl(u);
+            if (!res.ok) {
+                if (popup)
+                    popup.close();
+                toast("Preview returned HTTP " + res.status, "err");
+                return;
+            }
+            const type = (res.headers && res.headers["content-type"]) || "text/html; charset=utf-8";
+            const blob = new Blob([res.body || new Uint8Array()], { type });
+            const blobUrl = URL.createObjectURL(blob);
+            if (popup)
+                popup.location = blobUrl;
+            else
+                window.open(blobUrl, "_blank", "noopener");
+            setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+        }
+        catch (e) {
+            if (popup)
+                popup.close();
+            toast("Preview failed: " + (e && e.message ? e.message : String(e)), "err");
+        }
     }
     /* Preview URLs are synthetic mesh addresses. Resolve them in-browser through
        the runtime and hand the fetched response to the iframe as a blob URL. */

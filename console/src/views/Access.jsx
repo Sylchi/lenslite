@@ -747,7 +747,7 @@ export function AccessView() {
             <div class="space-y-3 p-4">
               <p class="text-[11.5px] leading-relaxed text-muted-foreground">
                 Mutating webhooks run first and may return JSON patches; validating webhooks then accept or deny the request. Both receive a standard{" "}
-                <span class="font-mono text-foreground/80">AdmissionReview v1</span> POST and can be a URL or an in-cluster Service.
+                <span class="font-mono text-foreground/80">AdmissionReview v1</span> POST and can be a URL or an in-cluster Service; local service DNS and synthetic mesh URLs are dispatched through the browser runtime internal proxy.
               </p>
               <div class="grid gap-2 sm:grid-cols-[130px_1fr]">
                 <select class={selectCls} aria-label="Webhook type" value={whKind()} onChange={(e) => setWhKind(e.currentTarget.value)}>

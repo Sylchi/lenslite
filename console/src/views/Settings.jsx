@@ -198,7 +198,7 @@ export function SettingsView() {
                 cluster runtime
               </Badge>
               <HelpPopover title="Runtime" label="About the runtime" class="ml-auto" width="w-[min(380px,calc(100vw-24px))]">
-                <p>Node-style and WASI pods, the service mesh, the API server/RBAC layer, the <span class="font-mono text-foreground/80">kube-core</span> kubectl + shell and custom images run entirely in the browser. Node-style workloads execute <span class="font-mono text-foreground/80">server.js</span> in Web Workers with browser shims; WASI workloads execute signed wasm32-wasip1 modules in Web Workers. The edge Worker serves fixed assets and the stateless push/Git bridges.</p>
+                <p>Node-style and WASI pods, the service mesh, the API server/RBAC layer, the <span class="font-mono text-foreground/80">kube-core</span> kubectl + shell and custom images run entirely in the browser. Node-style workloads execute <span class="font-mono text-foreground/80">server.js</span> in Web Workers with browser shims; WASI workloads execute signed wasm32-wasip1 modules in Web Workers. Service, pod and preview traffic is routed in-page through the runtime internal proxy — no host process, external cluster or CORS relay is needed for the local cluster; the static host only serves the built files.</p>
               </HelpPopover>
             </div>
             <div>
@@ -518,7 +518,7 @@ export function SettingsView() {
               <Info class="size-3.5 text-muted-foreground"/>
               About
               <HelpPopover title="About Vision" label="About Vision" class="ml-auto" width="w-[min(340px,calc(100vw-24px))]">
-                <p>Vision is served over HTTPS with COOP + COEP headers (the included <span class="font-mono text-foreground/80">_headers</span> file covers Cloudflare Workers/Pages and any host that reads it). Cluster compute runs on the local runtime; the edge serves fixed assets, published images and stateless API bridges.</p>
+                <p>Vision is served from a static host over HTTPS with COOP + COEP headers (the included <span class="font-mono text-foreground/80">_headers</span> file where supported, and the service worker on GitHub Pages). Cluster compute, API, Git, registry and push clients run in the browser; there is no Worker or backend bridge.</p>
               </HelpPopover>
             </div>
             <div class="mt-3 space-y-1 font-mono text-[10.5px] text-muted-foreground/80">

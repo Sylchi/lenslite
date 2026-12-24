@@ -232,6 +232,14 @@ function normHeaders(headers) {
 }
 function makeResp(status, headers, bytes) {
     const h = normHeaders(headers);
+    const readHeader = (name) => {
+        const k = String(name || "").toLowerCase();
+        return Object.prototype.hasOwnProperty.call(h, k) ? h[k] : null;
+    };
+    if (typeof h.get !== "function")
+        Object.defineProperty(h, "get", { value: readHeader, enumerable: false });
+    if (typeof h.has !== "function")
+        Object.defineProperty(h, "has", { value: (name) => readHeader(name) != null, enumerable: false });
     const body = bytes instanceof Uint8Array ? bytes : textBytes(bytes);
     const text = decoder.decode(body);
     return {
@@ -279,6 +287,68 @@ function extname(p) {
     const b = String(p || "").split("/").pop() || "";
     const i = b.lastIndexOf(".");
     return i > 0 ? b.slice(i).toLowerCase() : "";
+}
+function rawHostname(input) {
+    let raw = String(input == null ? "" : input).trim().toLowerCase();
+    if (!raw)
+        return "";
+    if (raw.includes("://")) {
+        try {
+            raw = new URL(raw).hostname.toLowerCase();
+        }
+        catch {
+            return "";
+        }
+    }
+    else {
+        raw = raw.split("/")[0].split("?")[0].split("#")[0];
+    }
+    if (raw.startsWith("[") && raw.endsWith("]"))
+        raw = raw.slice(1, -1);
+    if (!raw.startsWith("[") && /^[^:]+:\d+$/.test(raw))
+        raw = raw.replace(/:\d+$/, "");
+    return raw.replace(/\.$/, "");
+}
+/** True for names that only exist inside the browser-local cluster mesh. */
+export function isInternalRuntimeHost(input) {
+    const host = rawHostname(input);
+    if (!host)
+        return false;
+    if (host === "mesh" || host === "mesh.lenslite.local" || host === "localhost" || host === "127.0.0.1" || host === "::1")
+        return true;
+    if (host.endsWith(".mesh.lenslite.local"))
+        return true;
+    if (host === "cluster.local" || host.endsWith(".cluster.local"))
+        return true;
+    if (host === "svc" || host.endsWith(".svc") || host.endsWith(".svc.mesh") || host.endsWith(".pod.mesh"))
+        return true;
+    return false;
+}
+/** Parse Kubernetes service/pod DNS names handled by the in-browser proxy. */
+export function parseRuntimeHost(input) {
+    const host = rawHostname(input);
+    if (!host)
+        return null;
+    const labels = host.split(".");
+    const match = (suffix) => {
+        if (labels.length !== suffix.length + 2)
+            return null;
+        for (let i = 0; i < suffix.length; i++)
+            if (labels[labels.length - suffix.length + i] !== suffix[i])
+                return null;
+        return { name: labels[0], ns: labels[1] };
+    };
+    for (const suffix of [["svc", "cluster", "local"], ["svc"], ["svc", "mesh"], ["cluster", "local"]]) {
+        const m = match(suffix);
+        if (m)
+            return { kind: "service", name: m.name, ns: m.ns };
+    }
+    for (const suffix of [["pod", "cluster", "local"], ["pod"], ["pod", "mesh"]]) {
+        const m = match(suffix);
+        if (m)
+            return { kind: "pod", name: m.name, ns: m.ns };
+    }
+    return null;
 }
 export class BrowserRuntime {
     kind = "browser";
@@ -510,7 +580,12 @@ export class BrowserRuntime {
                 const headers = (msg.options && msg.options.headers) || {};
                 const method = (msg.options && msg.options.method) || "GET";
                 const bodyBytes = msg.body ? dec64(msg.body) : new Uint8Array();
-                void this.fetchInternalUrl(msg.url, { method, headers, body: bodyBytes.length ? bodyBytes : undefined }).then((res) => {
+                void this.fetchInternalUrl(msg.url, {
+                    method, headers,
+                    body: bodyBytes.length ? bodyBytes : undefined,
+                    namespace: pod.ns,
+                    podName: pod.name,
+                }).then((res) => {
                     try {
                         entry.worker.postMessage({
                             type: "http-get-response", id: msg.id, status: res.status,
@@ -929,6 +1004,47 @@ export class BrowserRuntime {
         if (sp)
             return await this.routeService(sp.svcKey, sp.rest + url.search, req);
         const host = url.hostname.toLowerCase();
+        /* Cluster DNS and synthetic mesh names resolve before Gateway host
+           matching (a listener without a hostname must not swallow cluster
+           service/pod DNS traffic). */
+        const hostParts = host.split(".");
+        if (host.endsWith(".mesh.lenslite.local") && hostParts.length >= 4) {
+            const podName = hostParts[0];
+            const podNs = hostParts[1];
+            const pod = S.pods.find((p) => p.name === podName && p.ns === podNs);
+            if (!pod)
+                return jsonResult(404, { error: "pod not found", pod: podName, namespace: podNs });
+            if (pod.status !== "Running")
+                return jsonResult(503, { error: "pod is not ready", pod: podName, status: pod.status });
+            return await this.dispatchPod(pod, req);
+        }
+        const runtimeHost = parseRuntimeHost(host);
+        if (runtimeHost) {
+            const fullPath = url.pathname + url.search;
+            if (runtimeHost.kind === "service") {
+                const svc = S.services.find((s) => s.ns === runtimeHost.ns && s.name === runtimeHost.name);
+                if (!svc)
+                    return jsonResult(404, { error: "service not found", service: runtimeHost.ns + "/" + runtimeHost.name });
+                return await this.routeService(svc.ns + "/" + svc.name, fullPath, req);
+            }
+            const pod = S.pods.find((p) => p.name === runtimeHost.name && p.ns === runtimeHost.ns);
+            if (!pod)
+                return jsonResult(404, { error: "pod not found", pod: runtimeHost.name, namespace: runtimeHost.ns });
+            if (pod.status !== "Running")
+                return jsonResult(503, { error: "pod is not ready", pod: runtimeHost.name, status: pod.status });
+            return await this.dispatchPod(pod, req);
+        }
+        if (opts.namespace && !host.includes(".")) {
+            const svc = S.services.find((s) => s.ns === opts.namespace && s.name === host);
+            if (svc)
+                return await this.routeService(svc.ns + "/" + svc.name, url.pathname + url.search, req);
+        }
+        if (host === "mesh.lenslite.local" || host === "mesh" || host === "localhost" || host === "127.0.0.1") {
+            if (url.pathname === "/") {
+                return htmlResult(200, '<!doctype html><html><head><meta charset="utf-8"><title>Vision mesh</title></head><body style="font:14px system-ui;background:#14171c;color:#d4d8df;padding:40px"><h1>Vision service mesh</h1><p>In-browser service mesh. Try <code>/__svc/&lt;ns&gt;/&lt;service&gt;/</code>.</p></body></html>');
+            }
+            return jsonResult(404, { error: "not found", path: url.pathname });
+        }
         const gwReq = resolveGatewayRequest({
             host,
             path: url.pathname + url.search,
@@ -951,23 +1067,6 @@ export class BrowserRuntime {
             }
             const svcNs = gwReq.service.ns, svcName = gwReq.service.name;
             return await this.routeService(svcNs + "/" + svcName, gwReq.path || (url.pathname + url.search), { ...req, method: gwReq.kind === "grpc" ? "POST" : req.method, headers: gwReq.headers || headers });
-        }
-        const hostParts = host.split(".");
-        if (host.endsWith(".mesh.lenslite.local") && hostParts.length >= 4) {
-            const podName = hostParts[0];
-            const podNs = hostParts[1];
-            const pod = S.pods.find((p) => p.name === podName && p.ns === podNs);
-            if (!pod)
-                return jsonResult(404, { error: "pod not found", pod: podName, namespace: podNs });
-            if (pod.status !== "Running")
-                return jsonResult(503, { error: "pod is not ready", pod: podName, status: pod.status });
-            return await this.dispatchPod(pod, req);
-        }
-        if (host === "mesh.lenslite.local" || host === "mesh" || host === "localhost" || host === "127.0.0.1") {
-            if (url.pathname === "/") {
-                return htmlResult(200, '<!doctype html><html><head><meta charset="utf-8"><title>Vision mesh</title></head><body style="font:14px system-ui;background:#14171c;color:#d4d8df;padding:40px"><h1>Vision service mesh</h1><p>In-browser service mesh. Try <code>/__svc/&lt;ns&gt;/&lt;service&gt;/</code>.</p></body></html>');
-            }
-            return jsonResult(404, { error: "not found", path: url.pathname });
         }
         return jsonResult(404, { error: "unknown host", host });
     }
@@ -1041,6 +1140,25 @@ export class BrowserRuntime {
             "No live URL yet for this " + kind + " — wait for the container to finish starting." +
             "</body>");
     }
+}
+/** Fetch helper for the browser shell: local cluster URLs use the runtime proxy. */
+export async function browserFetch(input, init = {}) {
+    const raw = typeof input === "string" ? input : (input && input.url) || String(input);
+    let parsed = null;
+    try {
+        parsed = new URL(raw, typeof location !== "undefined" && location.href ? location.href : "http://mesh.lenslite.local/");
+    }
+    catch { /* leave to native fetch */ }
+    const rt = getRuntime();
+    if (rt && parsed && (isInternalRuntimeHost(parsed.hostname) || /^\/(__svc|__mesh|__dns)\//.test(parsed.pathname))) {
+        try {
+            return await rt.fetchUrl(parsed.href, init);
+        }
+        catch (e) {
+            return makeResp(502, { "content-type": "application/json" }, encoder.encode(JSON.stringify({ error: e && e.message ? e.message : String(e) })));
+        }
+    }
+    return fetch(input, init);
 }
 let runtimeInstance = null;
 export function getRuntime() {

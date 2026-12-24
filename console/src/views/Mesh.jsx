@@ -344,7 +344,7 @@ export function MeshView() {
     return (<div class="mx-auto w-full max-w-[1400px] px-4 py-5 lg:px-6">
       <PageHeader title="Service mesh" sub={<>Round-robin routing between containers · <span class="font-mono text-foreground/70">{shortMesh() || "starting…"}</span></>} actions={<>
             <HelpPopover title="How the mesh works" label="How the mesh works" width="w-[min(370px,calc(100vw-24px))]">
-              <p>The console writes a route table whenever pods change; requests to <span class="font-mono text-foreground/80">/__svc/&lt;ns&gt;/&lt;name&gt;/</span> are load balanced round-robin across ready endpoints. The access log records every probe and preview.</p>
+              <p>The console writes a route table whenever pods change; requests to <span class="font-mono text-foreground/80">/__svc/&lt;ns&gt;/&lt;name&gt;/</span>, Kubernetes service/pod DNS names and Gateway hostnames are routed in-page and load balanced round-robin across ready endpoints by the internal proxy. The access log records every probe and preview.</p>
             </HelpPopover>
             <Button variant="outline" size="sm" onClick={() => openModal("service")}><Plus class="size-3.5"/>New service</Button>
             <Button variant="outline" size="sm" onClick={refreshAccess}><RefreshCw class="size-3.5"/>Refresh log</Button>

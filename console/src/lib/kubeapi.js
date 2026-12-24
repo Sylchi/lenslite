@@ -8,7 +8,7 @@
 import { S, save, logEvent, volRemoveAll } from "./store";
 import { now, uid, validName, imageOf, imageRef, clamp, IMAGES } from "./core";
 import { hostRandomBytes } from "./host-entropy";
-import { getRuntime } from "./runtime";
+import { getRuntime, isInternalRuntimeHost } from "./runtime";
 import { Controller, removePod, startStandalonePod } from "./controller";
 import { toast } from "./toast";
 import { reconcileCertManager, normalizeCertificateSpec } from "./cert-manager";
@@ -1239,7 +1239,7 @@ async function callAdmission(kind, obj, group, version, plural, resourceKind, op
                         try { return parsed.origin === new URL(rt.meshUrl).origin; }
                         catch { return false; }
                     })());
-                    const syntheticHost = host === "mesh.lenslite.local" || host === "mesh" || host === "localhost" || host === "127.0.0.1" || host.endsWith(".mesh.lenslite.local");
+                    const syntheticHost = isInternalRuntimeHost(host);
                     if (rt && (/^https?:$/.test(parsed.protocol)) && (sameMeshOrigin || syntheticHost))
                         meshUrl = parsed.toString();
                 }

@@ -3,7 +3,7 @@ import { uid, now, randInt, imageRef, IMAGES, parseCpuRequest, parseMemRequest, 
 import { S, save, flushSave, logEvent, normalizeVolPath, volGet, volWrite, volRemoveAll, volList, vfsRead, vfsWrite, vfsDelete, vfsKeys, hydrateClusterState, loadRuntimeFiles, detectHostProfile, seedVfsIfNeeded, makeNode, defaultNodes, defaultStorageClasses, exportBundle, importBundle, resetAllData as resetStoreData, nodeByName, nodeById, deploymentById, serviceById, volumeById, storageClassById, podsOf, runningPodsOf, endpointsFor, nodeInternalIP, nodeCapacity, nodeUsed, usedByDeployment, } from "./store";
 import { startClusterAgent, removeClusterNode, shutdownClusterRuntime } from "./cluster-browser";
 import { Controller, removePod, restartPod, syncRoutes, bootRuntime, depResources, } from "./controller";
-import { pushLog } from "./runtime";
+import { pushLog, browserFetch } from "./runtime";
 import { toast } from "./toast";
 import { ensureAccessDefaults, applyAccessDoc, deleteAccessResource, kubeApi, createServiceAccount, createSecret, createConfigMap, createRole, createClusterRole, createRoleBinding, createClusterRoleBinding, createWebhookConfig, } from "./kubeapi";
 import { setFluxHooks } from "./flux";
@@ -1453,7 +1453,7 @@ function prepareRunner(io, cwd, scriptDir, proc, makeRequire) {
         const req = makeRequire(file ? file.slice(0, file.lastIndexOf("/")) || "/" : scriptDir);
         proc.argv = argv;
         const fn = new AsyncFunction("console", "require", "module", "exports", "process", "__filename", "__dirname", "Buffer", "setTimeout", "clearTimeout", "setInterval", "clearInterval", "URL", "TextEncoder", "TextDecoder", "fetch", "structuredClone", src);
-        const result = fn(shimConsole, req, mod, exp, proc, file || "<eval>", file ? file.slice(0, file.lastIndexOf("/")) || "/" : scriptDir, Buffer, setTimeout, clearTimeout, setInterval, clearInterval, URL, TextEncoder, TextDecoder, fetch.bind(globalThis), structuredClone);
+        const result = fn(shimConsole, req, mod, exp, proc, file || "<eval>", file ? file.slice(0, file.lastIndexOf("/")) || "/" : scriptDir, Buffer, setTimeout, clearTimeout, setInterval, clearInterval, URL, TextEncoder, TextDecoder, (input, init) => browserFetch(input, init), structuredClone);
         await result;
         return result;
     };
