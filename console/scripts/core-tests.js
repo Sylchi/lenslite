@@ -32,6 +32,7 @@ import { applyAccessDoc, kubeApi, ensureAccessDefaults, primaryAdminToken, allAp
 import { BrowserRuntime, browserFetch, isInternalRuntimeHost, parseRuntimeHost, setRuntime } from "../src/lib/runtime";
 import { normalizeGitRepository, normalizeOciRepository, normalizeHelmRepository, normalizeHelmChart, normalizeKustomization, normalizeHelmRelease, reconcileFlux, fluxSummary, clearFluxCache, buildKustomization, selectSemverVersion, parseFluxDuration } from "../src/lib/flux";
 import { GIT_API, GIT_STORAGE_KEY, gitCommit, gitConfig, gitLogout, gitReadFileBytes, gitTree, refreshGitSession, saveGitConfig } from "../src/lib/git";
+import { GOOGLE_CONTACTS_PENDING_KEY, GOOGLE_CONTACTS_SCOPE, GOOGLE_PEOPLE_CONNECTIONS_URL, GOOGLE_REVOKE_URL, GOOGLE_TOKEN_URL, buildGoogleContactsAuthUrl, completeGoogleContactsRedirect, createGooglePkce, googleContactsRedirectUri, parseGoogleContactPerson, parseGoogleContactsResponse, startGoogleContactsImport } from "../src/lib/google-contacts";
 import { TAB_HEARTBEAT_INTERVAL_MS, TAB_MAX_GAP_MS, TAB_MICROS_PER_MS, HARDWARE_BUSES, SERVICE_KINDS, SERVICE_KIND_IDS, PRICE_UNITS, normalizeWebGPUAdapter, webgpuCapabilitySummary, selectComputeBackend, planWebGPUCompute, normalizeCapabilities, normalizeAttestationClaims, normalizeAttestationEvidence, createAttestationChallenge, validateAttestationChallenge, validateAttestationShape, createAttestationRecord, verifyAttestation, attestationSigningString, availabilityEarnedMicros, accrueTabTime, createAvailabilityReceipt, verifyAvailabilityReceipt, verifyAvailabilityChain, availabilitySigningString, normalizeServiceKind, normalizeServiceName, normalizeHostname, normalizePricing, createServiceRecord, verifyServiceRecord, serviceSigningString, normalizeMailAddress, parseMailAddress, mailboxAddress, createMailMessage, verifyMailMessage, mailSigningString, contentTypeForPath, normalizeWebsiteFilePath, normalizeWebsiteFiles, resolveWebsiteRequest, createDatabaseState, databasePut, databaseGet, databaseDelete, databaseQuery, databaseStats } from "../src/lib/marketplace-core";
 import { setMarketplaceTransport, ensureMarketplaceState, startMarketplaceTab, stopMarketplaceTab, heartbeatMarketplaceTab, verifyAvailabilityChainLocal, detectWebGPU, selectLocalComputeBackend, runComputeJob, probeHardware, beginAttestation, attestHardware, verifyLocalAttestation, joinHardware, publishMarketplaceService, hostWebsite, removeWebsite, resolveMarketplaceRequest, dispatchMarketplaceRequest, marketplaceInternalFetch, registerMarketplaceGatewayHandler, hostEmail, sendMailMessage, deliverMailMessage, verifyMailbox, hostPhone, hostDatabase, databasePutDoc, databaseGetDoc, databaseDeleteDoc, queryDatabase, databaseStatsFor, handleMarketplacePeerFrame, refreshMarketplaceRecords, initMarketplace, stopMarketplace, resetMarketplaceForTests, marketplaceSummary } from "../src/lib/marketplace";
 const root = process.env.LENSLITE_ROOT || process.cwd();
@@ -2563,7 +2564,8 @@ await test("exchange is wired into site navigation, store, transport and gateway
     assert.match(gatewaySrc, /async function handleExchangeMessage/);
     assert.match(gatewaySrc, /msg\.type === "exchange-publish"/);
     assert.match(gatewaySrc, /msg\.type === "exchange-query"/);
-    assert.match(gatewaySrc, /exchange: serializeExchange\(\)/);
+    assert.match(gatewaySrc, /const exchangeOffers = new EphemeralCache/);
+    assert.match(gatewaySrc, /type: "exchange-query-response"/);
     assert.match(appSrc, /initMeshExchange/);
     assert.match(appSrc, /ExchangeView/);
     assert.match(shellSrc, /view: "exchange"/);
@@ -5220,6 +5222,163 @@ await test("Git view keeps a PAT in browser localStorage and calls GitHub REST d
         globalThis.fetch = origFetch;
         Object.defineProperty(globalThis, "localStorage", { value: origStorage, configurable: true, writable: true });
     }
+});
+
+await test("Google Contacts People API parsing selects primary fields and enforces bounds", () => {
+    const grace = parseGoogleContactPerson({
+        names: [{ displayName: "Wrong Name" }, { displayName: "Grace Hopper", metadata: { primary: true } }],
+        emailAddresses: [{ value: "secondary@example.com" }, { value: "grace@example.com", metadata: { primary: true } }],
+        phoneNumbers: [{ value: "+1 555 0100" }],
+        organizations: [{ name: "US Navy", title: "Rear Admiral", metadata: { primary: true } }],
+        biographies: [{ value: "Compiler pioneer" }],
+    });
+    assert.deepEqual(grace, {
+        name: "Grace Hopper", email: "grace@example.com", phone: "+1 555 0100",
+        org: "US Navy", title: "Rear Admiral", note: "Compiler pioneer", source: "google-contacts",
+    });
+    const derived = parseGoogleContactPerson({
+        names: [{ givenName: "Ada", familyName: "Lovelace" }],
+        emailAddresses: [{ value: "ada@example.com" }],
+    });
+    assert.equal(derived.name, "Ada Lovelace");
+    assert.equal(derived.email, "ada@example.com");
+    assert.equal(parseGoogleContactPerson({ organizations: [{ name: "No name or handle" }] }), null);
+    const page = parseGoogleContactsResponse({
+        connections: [
+            { names: [{ displayName: "One" }] },
+            { names: [{ displayName: "Two" }] },
+            { names: [{ displayName: "Three" }] },
+            { organizations: [{ name: "Skipped" }] },
+        ],
+        nextPageToken: "next-page",
+    }, { limit: 2 });
+    assert.equal(page.contacts.length, 2);
+    assert.equal(page.contacts[0].name, "One");
+    assert.equal(page.received, 4);
+    assert.equal(page.nextPageToken, "next-page");
+});
+
+await test("Google Contacts OAuth uses PKCE redirect and never stores the access token", async () => {
+    const base = googleContactsRedirectUri({ origin: "https://sylchi.github.io" }, "/lenslite/");
+    assert.equal(base, "https://sylchi.github.io/lenslite/");
+    const pkce = await createGooglePkce();
+    assert.match(pkce.verifier, /^[A-Za-z0-9_-]{43}$/);
+    assert.match(pkce.challenge, /^[A-Za-z0-9_-]{43}$/);
+    const auth = new URL(buildGoogleContactsAuthUrl({
+        redirectUri: base, state: "state-123", challenge: pkce.challenge,
+    }));
+    assert.equal(auth.origin, "https://accounts.google.com");
+    assert.equal(auth.pathname, "/o/oauth2/v2/auth");
+    assert.equal(auth.searchParams.get("response_type"), "code");
+    assert.equal(auth.searchParams.get("scope"), GOOGLE_CONTACTS_SCOPE);
+    assert.equal(auth.searchParams.get("redirect_uri"), base);
+    assert.equal(auth.searchParams.get("code_challenge"), pkce.challenge);
+    assert.equal(auth.searchParams.get("code_challenge_method"), "S256");
+    assert.equal(auth.searchParams.get("access_type"), "online");
+    assert.equal(auth.searchParams.has("client_secret"), false);
+
+    const map = new Map();
+    const storage = {
+        getItem: (k) => (map.has(String(k)) ? map.get(String(k)) : null),
+        setItem: (k, v) => map.set(String(k), String(v)),
+        removeItem: (k) => map.delete(String(k)),
+    };
+    const loc = {
+        origin: "https://sylchi.github.io",
+        href: "https://sylchi.github.io/lenslite/",
+        assign(url) { this.href = url; },
+    };
+    let assigned = "";
+    const started = await startGoogleContactsImport({
+        location: loc, sessionStorage: storage, now: 1_000_000, basePath: "/lenslite/",
+        navigate: (url) => { assigned = url; },
+    });
+    assert.equal(assigned, started.authUrl);
+    assert.equal(new URL(assigned).searchParams.get("state"), started.state);
+    const pendingRaw = map.get(GOOGLE_CONTACTS_PENDING_KEY);
+    assert.ok(pendingRaw);
+    assert.equal(map.size, 1);
+    assert.equal(JSON.parse(pendingRaw).state, started.state);
+    assert.equal(/token|secret/i.test(pendingRaw), false);
+
+    const calls = [];
+    const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+    const fetchImpl = async (url, init = {}) => {
+        const u = String(url);
+        calls.push({ url: u, method: init.method || "GET", headers: init.headers || {}, body: init.body || "" });
+        if (u === GOOGLE_TOKEN_URL) {
+            const form = new URLSearchParams(String(init.body || ""));
+            assert.equal(form.get("code"), "auth-code-1");
+            assert.equal(form.get("redirect_uri"), base);
+            assert.equal(form.get("grant_type"), "authorization_code");
+            assert.equal(form.get("code_verifier"), JSON.parse(pendingRaw).verifier);
+            assert.ok(form.get("client_id"));
+            assert.ok(form.get("client_secret"));
+            return json({ access_token: "ya29.google-test-token", token_type: "Bearer", expires_in: 3600 });
+        }
+        if (u.startsWith(GOOGLE_PEOPLE_CONNECTIONS_URL)) {
+            assert.equal(init.headers.authorization, "Bearer ya29.google-test-token");
+            const target = new URL(u);
+            assert.match(target.searchParams.get("personFields"), /names/);
+            assert.equal(target.searchParams.get("pageSize"), "1000");
+            if (!target.searchParams.get("pageToken"))
+                return json({ connections: [{ names: [{ displayName: "Alice" }], emailAddresses: [{ value: "alice@example.com" }] }], nextPageToken: "page-two" });
+            assert.equal(target.searchParams.get("pageToken"), "page-two");
+            return json({ connections: [{ names: [{ displayName: "Bob" }], phoneNumbers: [{ value: "+1 555 0101" }] }] });
+        }
+        if (u === GOOGLE_REVOKE_URL) {
+            assert.match(String(init.body || ""), /token=ya29\.google-test-token/);
+            return new Response("", { status: 200 });
+        }
+        throw new Error("unexpected URL " + u);
+    };
+    loc.href = "https://sylchi.github.io/lenslite/?code=auth-code-1&state=" + encodeURIComponent(started.state);
+    let cleanedUrl = "";
+    const imported = [];
+    const result = await completeGoogleContactsRedirect({
+        location: loc, sessionStorage: storage, fetchImpl, now: 1_000_100,
+        replaceUrl: (u) => { cleanedUrl = u; },
+        addContact: (contact, opts) => { imported.push({ contact, opts }); },
+    });
+    assert.equal(cleanedUrl, "/lenslite/");
+    assert.deepEqual(result, { ok: true, fetched: 2, imported: 2, skipped: 0, pages: 2, truncated: false });
+    assert.equal(imported.length, 2);
+    assert.equal(imported[0].contact.source, "google-contacts");
+    assert.deepEqual(imported[0].opts, { source: "google-contacts", merge: true });
+    assert.equal(calls.filter((c) => c.url === GOOGLE_REVOKE_URL).length, 1);
+    assert.equal(calls.some((c) => c.url.startsWith(GOOGLE_PEOPLE_CONNECTIONS_URL)), true);
+    assert.equal(map.has(GOOGLE_CONTACTS_PENDING_KEY), false);
+    assert.ok([...map.values()].every((v) => !String(v).includes("ya29.google-test-token")));
+
+    const second = await startGoogleContactsImport({
+        location: loc, sessionStorage: storage, now: 2_000_000, basePath: "/lenslite/", navigate: () => {},
+    });
+    loc.href = "https://sylchi.github.io/lenslite/?code=auth-code-2&state=wrong-state";
+    await assert.rejects(() => completeGoogleContactsRedirect({
+        location: loc, sessionStorage: storage, fetchImpl, now: 2_000_100,
+    }), /state did not match/);
+    assert.equal(map.has(GOOGLE_CONTACTS_PENDING_KEY), false);
+    assert.ok(second.state);
+});
+
+await test("Google Contacts import is wired into Contacts, App and docs", () => {
+    const contactsView = readFileSync(join(root, "console/src/views/Contacts.jsx"), "utf8");
+    const app = readFileSync(join(root, "console/src/App.jsx"), "utf8");
+    const google = readFileSync(join(root, "console/src/lib/google-contacts.js"), "utf8");
+    const readme = readFileSync(join(root, "README.md"), "utf8");
+    assert.match(contactsView, /startGoogleContactsImport/);
+    assert.match(contactsView, /Google Contacts/);
+    assert.match(app, /completeGoogleContactsRedirect/);
+    assert.match(google, /accounts\.google\.com\/o\/oauth2\/v2\/auth/);
+    assert.match(google, /people\.googleapis\.com/);
+    assert.match(google, /GOOGLE_CONTACTS_SCOPE/);
+    assert.match(google, /code_challenge_method/);
+    assert.match(google, /client_secret/);
+    assert.match(google, /finally/);
+    assert.match(google, /revokeGoogleAccessToken/);
+    assert.equal(/localStorage/.test(google), false);
+    assert.match(readme, /Google Contacts/);
+    assert.match(readme, /authorized redirect URI/);
 });
 
 import { runMarketplaceTests } from "./marketplace-tests.js";

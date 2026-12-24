@@ -13,6 +13,7 @@ import {
     contactEndpoints, addContactEndpoint, removeContactEndpoint, signedMyContactCard,
 } from "@/lib/contacts";
 import { publishMyReachRecord } from "@/lib/mesh-overlay";
+import { startGoogleContactsImport } from "@/lib/google-contacts";
 import { addMeshContact, removeMeshContact, meshContactCard } from "@/lib/tor-mesh";
 import { openChatWithDevice } from "@/lib/chat";
 import { syncRelayPeers } from "@/lib/relay";
@@ -111,6 +112,7 @@ export function ContactsView() {
     const [addNote, setAddNote] = createSignal("");
     const [addPaste, setAddPaste] = createSignal("");
     const [share, setShare] = createSignal(null);
+    const [googleBusy, setGoogleBusy] = createSignal(false);
     const [shareNfcBusy, setShareNfcBusy] = createSignal(false);
     const [reachBusy, setReachBusy] = createSignal(false);
     const [epKind, setEpKind] = createSignal("email");
@@ -424,6 +426,20 @@ export function ContactsView() {
             toast(e && e.message ? e.message : String(e), "err");
         }
     }
+    async function importGoogleContacts() {
+        if (googleBusy())
+            return;
+        setGoogleBusy(true);
+        try {
+            await startGoogleContactsImport();
+        }
+        catch (e) {
+            toast(e && e.message ? e.message : String(e), "err");
+        }
+        finally {
+            setGoogleBusy(false);
+        }
+    }
     async function onPhotoFile(e) {
         const input = e.currentTarget;
         const file = filesFirst(input.files);
@@ -539,6 +555,10 @@ export function ContactsView() {
                         <Button variant="outline" size="sm" class="h-8" onClick={() => void pickDeviceContacts()} title="Import from your phone or browser contacts picker">
                             <Smartphone class="size-3.5" /> Device contacts
                         </Button>
+                        <Button variant="outline" size="sm" class="h-8" disabled={googleBusy()} onClick={() => void importGoogleContacts()} title="Import directly from Google Contacts; the access token stays in memory and is revoked after import">
+                            <Show when={googleBusy()} fallback={<Globe class="size-3.5" />}><LoaderCircle class="size-3.5 animate-spin" /></Show>
+                            Google Contacts
+                        </Button>
                         <Show when={businessCardTextExtractionSupported()}>
                             <Button variant="outline" size="sm" class="h-8" onClick={() => photoInput?.click()}>
                                 <ImageIcon class="size-3.5" /> Photo card
@@ -554,9 +574,10 @@ export function ContactsView() {
                     <div class="thin-scroll max-h-[calc(100dvh-330px)] overflow-y-auto">
                         <Show when={filtered().length} fallback={
                             <div class="p-6">
-                                <EmptyState icon={Users} title="No contacts match" body="Add a contact manually, paste a Vision card, or import vCard/CSV from Gmail, Google Contacts or Outlook.">
+                                <EmptyState icon={Users} title="No contacts match" body="Add a contact manually, paste a Vision card, connect Google Contacts, or import vCard/CSV from Gmail, Google Contacts or Outlook.">
                                     <Button size="sm" onClick={() => setAddOpen(true)}><UserPlus class="size-3.5" /> Add contact</Button>
                                     <Button size="sm" variant="outline" onClick={() => fileInput?.click()}><Upload class="size-3.5" /> Import file</Button>
+                                    <Button size="sm" variant="outline" disabled={googleBusy()} onClick={() => void importGoogleContacts()}><Globe class="size-3.5" /> Google Contacts</Button>
                                 </EmptyState>
                             </div>
                         }>
@@ -806,7 +827,7 @@ export function ContactsView() {
                             <div><label class={labelCls}>Note</label><input class={inputCls + " h-8"} aria-label="Contact note" value={addNote()} onInput={(e) => setAddNote(e.currentTarget.value)} placeholder="Met at the workshop" /></div>
                         </div>
                         <div class="rounded-lg border border-border bg-background/40 px-3 py-2 text-[10.5px] leading-relaxed text-muted-foreground">
-                            Everything is stored locally in this browser's state. Import a CSV/vCard downloaded from Gmail, Google Contacts or Outlook via the Import button for bulk adds; no account is connected.
+                            Everything is stored locally in this browser's state. Google Contacts import runs directly from this tab with Google OAuth, keeps the access token in memory only and revokes it after importing; CSV/vCard files from Gmail, Google Contacts or Outlook can be imported offline.
                         </div>
                     </div>
                     <div class="flex items-center justify-end gap-2 border-t border-border px-5 py-3">

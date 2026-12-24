@@ -2,7 +2,8 @@
  *
  * Personal contacts live in S.contacts; Tor mesh peers stay in S.mesh.contacts
  * so the existing mesh service discovery code keeps one source of truth.
- * Imports run completely in the browser: vCard (.vcf), CSV exports from
+ * Imports run completely in the browser: direct Google Contacts import via
+ * OAuth + People API (see google-contacts.js), vCard (.vcf), CSV exports from
  * Gmail/Google Contacts/Outlook, device contact picker and pasted text/cards.
  */
 import { S, save } from "./store";

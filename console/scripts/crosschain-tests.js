@@ -919,7 +919,8 @@ export async function runCrosschainTests({ test, assert, readSource }) {
         assert.match(gatewaySrc, /async function handleCrosschainMessage/);
         assert.match(gatewaySrc, /msg\.type === "crosschain-publish"/);
         assert.match(gatewaySrc, /msg\.type === "crosschain-query"/);
-        assert.match(gatewaySrc, /crosschain: serializeCrosschain\(\)/);
+        assert.match(gatewaySrc, /const crosschainRecords = \{/);
+        assert.match(gatewaySrc, /type: "crosschain-query-response"/);
         assert.match(gatewaySrc, /msg\.type === "crosschain-publish" \|\| msg\.type === "crosschain-query"/);
 
         assert.match(appSrc, /initCrosschain/);

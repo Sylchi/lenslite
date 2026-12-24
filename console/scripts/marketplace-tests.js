@@ -1156,7 +1156,8 @@ await test("marketplace is wired into store, app boot, transport, gateway relay 
     assert.match(gatewaySrc, /async function handleMarketplaceMessage/);
     assert.match(gatewaySrc, /msg\.type === "marketplace-publish"/);
     assert.match(gatewaySrc, /msg\.type === "marketplace-query"/);
-    assert.match(gatewaySrc, /marketplace: serializeMarketplace\(\)/);
+    assert.match(gatewaySrc, /const marketplaceRecords = \{/);
+    assert.match(gatewaySrc, /type: "marketplace-query-response"/);
     assert.match(gatewaySrc, /msg\.type === "marketplace-publish" \|\| msg\.type === "marketplace-query"/);
 
     assert.match(appSrc, /initMarketplace/);

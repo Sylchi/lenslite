@@ -12,6 +12,8 @@ import { initMeshTime } from "@/lib/mesh-time";
 import { initMeshExchange } from "@/lib/mesh-exchange";
 import { initMarketplace } from "@/lib/marketplace";
 import { initCrosschain } from "@/lib/crosschain";
+import { completeGoogleContactsRedirect } from "@/lib/google-contacts";
+import { toast } from "@/lib/toast";
 const VisionView = lazy(() => import("@/views/Vision").then((m) => ({ default: m.VisionView })));
 const HomeView = lazy(() => import("@/views/Home").then((m) => ({ default: m.HomeView })));
 const ChatsView = lazy(() => import("@/views/Chats").then((m) => ({ default: m.ChatsView })));
@@ -280,6 +282,17 @@ export function App() {
         initMeshExchange();
         void initMarketplace();
         void initCrosschain();
+        void completeGoogleContactsRedirect()
+            .then((result) => {
+            if (!result)
+                return;
+            toast("Imported " + result.imported + " contact" + (result.imported === 1 ? "" : "s") + " from Google Contacts" + (result.truncated ? " (first " + result.fetched + ")" : ""), "ok");
+            navigate("contacts");
+        })
+            .catch((err) => {
+            toast("Google Contacts import failed: " + (err && err.message ? err.message : String(err)), "err");
+            navigate("contacts");
+        });
         void import("@/lib/mutations")
             .then((m) => m.bootCluster())
             .then(() => initRealCluster())

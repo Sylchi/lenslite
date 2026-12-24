@@ -81,15 +81,16 @@ const controlServer = net.createServer((sock) => {
         const portMatch = /127\.0\.0\.1:(\d+)/.exec(line);
         const localPort = portMatch ? Number(portMatch[1]) : 0;
         let key;
+        const discardPk = /\bFlags=DiscardPK\b/.test(line);
         if (keySpec === "NEW:ED25519-V3") key = b64url(crypto.randomBytes(64));
         else key = keySpec.replace(/^ED25519-V3:/, "");
         const sid = serviceIdFor(key);
         onionPorts.set(sid + ".onion", localPort);
-        controlOps.push("ADD " + sid.slice(0, 8));
+        controlOps.push("ADD " + sid.slice(0, 8) + (discardPk ? " DISCARD" : ""));
         addSeq++;
         sock.write(
           "250-ServiceID=" + sid + "\r\n" +
-          "250-PrivateKey=ED25519-V3:" + key + "\r\n" +
+          (discardPk ? "" : "250-PrivateKey=ED25519-V3:" + key + "\r\n") +
           "250 OK\r\n"
         );
       } else if (line.startsWith("DEL_ONION ")) {
@@ -111,6 +112,18 @@ const targetServer = http.createServer((req, res) => {
     res.writeHead(200, { "content-type": "text/plain", "transfer-encoding": "chunked" });
     res.write("hel");
     res.end("lo");
+    return;
+  }
+  if (req.url === "/big-header") {
+    res.writeHead(200, { "content-type": "text/plain", "x-big": "a".repeat(40 * 1024), "content-length": 2 });
+    res.end("ok");
+    return;
+  }
+  if (req.url === "/many-headers") {
+    const headers = { "content-type": "text/plain", "content-length": 2 };
+    for (let i = 0; i < 300; i++) headers["x-h-" + i] = "v";
+    res.writeHead(200, headers);
+    res.end("ok");
     return;
   }
   if (req.url === "/echo") {
@@ -689,6 +702,14 @@ try {
   /* chunked response decoding */
   const chunked = await torFetch(a, { host: CHUNKED_ONION, path: "/chunked" });
   check("chunked Tor response is decoded", chunked.ok === true && Buffer.from(chunked.body, "base64").toString() === "hello", JSON.stringify({ ok: chunked.ok, body: chunked.body }));
+  const bigHeaderRes = await torFetch(a, { host: CHUNKED_ONION, path: "/big-header" });
+  check("oversized Tor response headers are rejected", bigHeaderRes.ok === false && /Tor peer response headers are too large/.test(bigHeaderRes.error || ""), bigHeaderRes.error);
+  const manyHeadersRes = await torFetch(a, { host: CHUNKED_ONION, path: "/many-headers" });
+  check("too many Tor response headers are rejected", manyHeadersRes.ok === false && /too many Tor peer response headers/.test(manyHeadersRes.error || ""), manyHeadersRes.error);
+  const tooManyReqHeaders = await torFetch(a, { host: CHUNKED_ONION, path: "/echo", headers: Object.fromEntries(Array.from({ length: 65 }, (_, i) => ["x-r-" + i, "v"])) });
+  check("too many tor-fetch request headers are rejected", tooManyReqHeaders.ok === false && /too many request headers/.test(tooManyReqHeaders.error || ""), tooManyReqHeaders.error);
+  const bigReqBody = await torFetch(a, { host: CHUNKED_ONION, path: "/echo", method: "POST", body: "A".repeat(Math.ceil((1024 * 1024 * 4) / 3) + 32) });
+  check("oversized tor-fetch request bodies are rejected before dialing", bigReqBody.ok === false && /body too large/.test(bigReqBody.error || ""), bigReqBody.error);
 
   /* reject non-onion destination and bad path */
   const badHost = await torFetch(a, { host: "127.0.0.1", path: "/" });
@@ -1176,37 +1197,27 @@ try {
   const exProfileRollbackRes = await nodeRequest(a, { type: "exchange-publish", record: exProfileRollback });
   check("exchange-publish rejects profile rollback", exProfileRollbackRes.ok === false && /rollback/i.test(exProfileRollbackRes.error || ""), exProfileRollbackRes.error);
 
-  /* reconnect replaces previous session and keeps the onion */
+  /* reconnect replaces the previous session; DiscardPK gives fresh ephemeral onions */
   const a2 = openNode({ url: base, nodeId, ...keyA });
   await a2.ready;
-  check("reconnect keeps onion address", a2.onion === a.onion, a.onion);
+  check("reconnect replaces the onion with a fresh ephemeral address", a2.onion !== a.onion, `${a.onion} -> ${a2.onion}`);
   await sleep(300);
   check("previous socket is closed on replacement", a.closed?.code === 1001, JSON.stringify(a.closed));
 
-  /* state persistence + DEL_ONION on disconnect */
+  /* no persisted state or private keys, DEL_ONION on disconnect */
   const before = controlOps.filter((op) => op.startsWith("DEL ")).length;
   a2.ws.close();
   for (let i = 0; i < 40 && controlOps.filter((op) => op.startsWith("DEL ")).length === before; i++) await sleep(100);
   check("disconnect removes the onion service", controlOps.filter((op) => op.startsWith("DEL ")).length > before);
   const a3 = openNode({ url: base, nodeId, ...keyA });
   await a3.ready;
-  check("reconnecting after disconnect restores the same onion", a3.onion === a.onion, `${a.onion} -> ${a3.onion}`);
+  check("reconnecting after disconnect creates another fresh ephemeral onion", a3.onion !== a.onion && a3.onion !== a2.onion, `${a2.onion} -> ${a3.onion}`);
   a3.ws.close();
   await sleep(200);
-
-  const saved = JSON.parse(fs.readFileSync(statePath, "utf8"));
-  check("state file pins onion key and device public key", !!saved.nodes?.[nodeId]?.key && saved.nodes[nodeId].pub === keyA.pub && saved.nodes[nodeId].onion === a.onion);
-  check("onion key and state are written with private file mode", (fs.statSync(statePath).mode & 0o077) === 0);
-  check("CAS registry packages, licenses and ledger persist in state", saved.cas?.packages?.length === 2 && saved.cas?.licenses?.length === 2 && saved.cas?.ledger?.length === 3 && saved.cas?.licenseSeq === 2 && saved.cas?.ledgerSeq === 3, JSON.stringify({ p: saved.cas?.packages?.length, l: saved.cas?.licenses?.length, g: saved.cas?.ledger?.length, ls: saved.cas?.licenseSeq, gs: saved.cas?.ledgerSeq }));
-  const blobPath = path.join(tmp, "cas", digest);
-  check("CAS blobs are written with private file mode", fs.existsSync(blobPath) && (fs.statSync(blobPath).mode & 0o077) === 0, blobPath);
-  check("wallet accounts, ledger, intents and withdrawals persist in state", Array.isArray(saved.wallet?.accounts) && saved.wallet.accounts.some((a) => a.nodeId === nodeId && a.balanceMicros === 10_012_499_999) && saved.wallet.accounts.some((a) => a.nodeId === "platform" && a.balanceMicros > 0) && saved.wallet.txs?.some((t) => t.kind === "deposit-usdc") && saved.wallet.txs?.some((t) => t.kind === "pkg-buy") && saved.wallet.usedSignatures?.includes(depSigA) && saved.wallet.withdrawals?.some((w) => w.id === wd.withdrawal.id && w.status === "paid"), JSON.stringify({ accounts: saved.wallet?.accounts?.length, txs: saved.wallet?.txs?.length, wd: saved.wallet?.withdrawals?.length }));
-  check("pod lease persists in wallet state", Array.isArray(saved.wallet?.podLeases) && saved.wallet.podLeases.some((l) => l.podId === "pod-test-1" && l.hours === 2));
-  check("time-witness key, binding and wallet ledger persist in state", typeof saved.timeWitness?.seed === "string" && Buffer.from(saved.timeWitness.seed, "base64").length === 32 && saved.nodes?.[timeNodeId]?.solPub === walletBound);
-  check("signed DNS directory records and revocations persist in state", Array.isArray(saved.dns?.records) && saved.dns.records.some((r) => r.name === dnsName && r.revoked === true && r.seq === 9 && r.owner === dnsNext.pub), JSON.stringify(saved.dns?.records?.map((r) => ({ name: r.name, seq: r.seq, revoked: r.revoked }))));
-  check("signed reach directory records and revocations persist in state", Array.isArray(saved.reach?.records) && saved.reach.records.some((r) => r.name === reachName && r.revoked === true && r.seq === 9 && r.owner === reachNext.pub), JSON.stringify(saved.reach?.records?.map((r) => ({ name: r.name, seq: r.seq, revoked: r.revoked }))));
-  check("telephony provider key, allocations and signed records persist in state", typeof saved.telephony?.key === "string" && Buffer.from(saved.telephony.key, "base64").length > 0 && Array.isArray(saved.telephony?.allocations) && saved.telephony.allocations.some((a) => a.number === "+15551230001" && a.owner === keyA.pub && a.nodeId === nodeId) && Array.isArray(saved.telephony?.records) && saved.telephony.records.some((r) => r.name === "15551230001.tel.mesh" && r.seq === 6 && r.owner === keyA.pub) && saved.telephony.records.some((r) => r.name === "acme-tel.provider.tel.mesh" && r.owner === telInfo.pubkey), JSON.stringify({ allocations: saved.telephony?.allocations?.map((a) => ({ number: a.number, owner: a.owner })), records: saved.telephony?.records?.map((r) => ({ name: r.name, seq: r.seq })) }));
-  check("signed exchange offers, cancellations and profiles persist in state", Array.isArray(saved.exchange?.offers) && saved.exchange.offers.some((o) => o.id === exOffer2.id && o.owner === keyA.pub) && !saved.exchange.offers.some((o) => o.id === exOffer1.id) && Array.isArray(saved.exchange?.cancels) && saved.exchange.cancels.some((c) => c.offerId === exOffer1.id) && Array.isArray(saved.exchange?.profiles) && saved.exchange.profiles.some((p) => p.owner === keyA.pub && p.roles.includes("gpu")), JSON.stringify({ offers: saved.exchange?.offers?.length, cancels: saved.exchange?.cancels?.length, profiles: saved.exchange?.profiles?.length }));
+  const addOps = controlOps.filter((op) => op.startsWith("ADD "));
+  check("all ADD_ONION requests use Flags=DiscardPK and never return a private key", addOps.length > 0 && addOps.every((op) => op.endsWith(" DISCARD")), JSON.stringify(addOps.slice(0, 4)));
+  check("gateway never writes state.json or CAS files to disk", !fs.existsSync(statePath) && !fs.existsSync(path.join(tmp, "cas")) && fs.readdirSync(tmp).every((name) => name === "cookie"), JSON.stringify(fs.readdirSync(tmp)));
+  check("ephemeral gateway state remains usable in memory only", a3.onion && !fs.existsSync(statePath));
 } catch (e) {
   check("test completed", false, e && e.stack ? e.stack : String(e));
 } finally {
